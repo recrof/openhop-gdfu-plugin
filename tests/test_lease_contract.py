@@ -136,3 +136,31 @@ def test_failed_native_begin_retains_handle_until_cleanup(monkeypatch, raises, c
     else:
         radio.close()
         assert closed and not radio.is_open
+
+
+def test_native_close_waits_for_gpio_worker_before_acknowledging(monkeypatch):
+    from openhop_gdfu.radio import Sx1262Gfsk
+    order = []
+    stop = threading.Event()
+    class Worker:
+        def join(self, timeout):
+            assert stop.is_set()
+            order.append('worker stopped')
+        def is_alive(self):return False
+    partial = SimpleNamespace(_gpio_manager=SimpleNamespace(_edge_stop_events={22:stop},_edge_threads={22:Worker()}),
+                              cleanup=lambda:order.append('pins closed'))
+    radio = Sx1262Gfsk({'radio_type':'sx1262'})
+    radio._radio = partial
+    monkeypatch.setattr(radio, '_front_end', lambda *args, **kwargs:None)
+    radio.close()
+    assert order == ['worker stopped','pins closed'] and not radio.is_open
+
+
+def test_native_begin_system_exit_becomes_a_recoverable_error(monkeypatch):
+    from openhop_gdfu.radio import Sx1262Gfsk, RadioError
+    def fail():raise SystemExit(1)
+    partial = SimpleNamespace(begin=fail,lora=object())
+    radio = Sx1262Gfsk({'radio_type':'sx1262'})
+    monkeypatch.setattr(radio, '_build_radio',lambda:partial)
+    with pytest.raises(RadioError):radio.open()
+    assert radio.is_open

@@ -271,7 +271,7 @@ class Takeover:
             "POST",
             "/api/radio_lease/acquire",
             body={"holder": "gdfu.updater", "ttl_s": 120, "confirm_mesh_suspend": True, "protocol_version": 2},
-            api_key=state["token"],
+            api_key=state["token"], timeout=75,
         )
         lease = _data(payload)
         if not isinstance(lease.get("lease_id"), str) or not lease["lease_id"]:
@@ -319,7 +319,7 @@ class Takeover:
                     if state.get("lease_id"):
                         result = _data(self.client.ok(
                             "POST", "/api/radio_lease/release",
-                            body={"lease_id": state["lease_id"], "radio_closed": True}, api_key=key
+                            body={"lease_id": state["lease_id"], "radio_closed": True}, api_key=key, timeout=75
                         ))
                         confirmed = result.get("state") == "idle" and result.get("radio_status") == "ok"
                     elif status.get("state") == "idle":
