@@ -362,6 +362,11 @@ class GdfuEngine:
                 "percent": 0,
                 "bytes_per_s": 0,
                 "resends": 0,
+                "frames": 0,
+                "lost_frames": 0,
+                "ack_rssi": None,
+                "ack_rssi_min": None,
+                "crc_errors": 0,
                 "started_at": time.time(),
                 "finished_at": None,
                 "error": None,
@@ -448,6 +453,8 @@ class _Session:
             self.session_id = secrets.randbits(64)
         self.seq = 0
         self.answered_at = 0.0
+        self.reply_rssi = None
+        self.crc_base = getattr(self.radio, "crc_errors", 0)
 
     def _check(self) -> None:
         if self.e._cancel_job.is_set():
@@ -474,7 +481,7 @@ class _Session:
             left = until - time.monotonic()
             if left <= 0:
                 return None
-            got = self.radio.recv(min(left, 0.2))
+            got = self.radio.recv(min(left, 0.2), want_rssi=True)
             if not got:
                 continue
             try:
@@ -487,25 +494,82 @@ class _Session:
                 and r.session_id == f.session_id
                 and r.sequence == f.sequence
             ):
+                self.reply_rssi = got[1] if len(got) > 1 else None
                 return r
 
-    def exchange(self, f: p.Frame, timeout_ms: int, tries: int) -> int:
-        """0 on ACK, the NACK code (>0), or -1 after every try timed out."""
+    def _link_stats(self, first_try: bool) -> dict:
+        """Per-frame link statistics for the job: loss, answer strength, garbled frames."""
+        job = self.e.job or {}
+        upd = {
+            "frames": job.get("frames", 0) + 1,
+            "lost_frames": job.get("lost_frames", 0) + (0 if first_try else 1),
+            "crc_errors": self.crc_errors(),
+        }
+        rssi = self.reply_rssi
+        if rssi is not None:
+            prev = job.get("ack_rssi")
+            # Smoothed over roughly the last ten answers.
+            upd["ack_rssi"] = round(rssi if prev is None else prev * 0.9 + rssi * 0.1, 1)
+            low = job.get("ack_rssi_min")
+            upd["ack_rssi_min"] = round(rssi if low is None else min(low, rssi), 1)
+        return upd
+
+    def crc_errors(self) -> int:
+        """Frames heard with a bad CRC since this session began (garbled, not missing)."""
+        return max(0, getattr(self.radio, "crc_errors", 0) - self.crc_base)
+
+    def _link_summary(self, elapsed: float, total: int) -> str:
+        job = self.e.job or {}
+        frames, lost = job.get("frames", 0), job.get("lost_frames", 0)
+        text = f"Image sent: {total} bytes in {elapsed:.1f} s ({int(total / max(elapsed, 1e-3))} B/s)"
+        if frames:
+            text += f"; {lost} of {frames} frames ({lost * 100 // frames}%) needed a resend"
+        if job.get("ack_rssi") is not None:
+            text += f"; answers at {job['ack_rssi']:.0f} dBm (weakest {job['ack_rssi_min']:.0f})"
+        if job.get("crc_errors"):
+            text += f"; {job['crc_errors']} garbled frames heard"
+        return text
+
+    def _link_note(self) -> str:
+        bits = []
+        if self.reply_rssi is not None:
+            bits.append(f"last answer at {self.reply_rssi:.0f} dBm")
+        bad = self.crc_errors()
+        if bad:
+            bits.append(f"{bad} garbled frame{'s' if bad != 1 else ''} heard so far")
+        return f" ({'; '.join(bits)})" if bits else ""
+
+    def exchange(self, f: p.Frame, timeout_ms: int = 0, tries: int = 1, waits_ms: Optional[list] = None) -> int:
+        """0 on ACK, the NACK code (>0), or -1 after every try timed out.
+
+        Each try waits timeout_ms for the answer, or the matching entry of
+        waits_ms when given (a backoff schedule; its length is the try count).
+        self.tries is how many sends this frame took.
+        """
+        waits = list(waits_ms) if waits_ms else [timeout_ms] * tries
         wait = self.answered_at + p.TARGET_TURNAROUND_MS / 1000 - time.monotonic()
         if wait > 0:
             time.sleep(wait)
-        for attempt in range(tries):
+        waited, logged = 0, False
+        for attempt, w in enumerate(waits):
             self._check()
-            r = self._exchange_once(f, timeout_ms / 1000)
+            self.tries = attempt + 1
+            r = self._exchange_once(f, w / 1000)
             if r is not None:
                 self.answered_at = time.monotonic()
                 self.reply = r
                 return 0 if r.type == p.ACK else max(1, r.offset)
-            if attempt == 0 and tries > 1:
-                ta = getattr(self.radio, "turnaround_ms", None)
-                extra = f" (TX->RX switch took {ta:.1f} ms; the target answers within ~1-2 ms)" if ta is not None else ""
-                self.e._log(f"No answer to {f.type_name} seq {f.sequence}; resending{extra}", "warning")
-            if self.e.job is not None:
+            waited += w
+            last = attempt == len(waits) - 1
+            # Quick resends are routine on a lossy link; say so only once a frame
+            # has gone unanswered for a while (or at once, for the slow kinds).
+            if not logged and not last and waited >= min(400, max(waits)):
+                logged = True
+                self.e._log(
+                    f"No answer to {f.type_name} seq {f.sequence} after {waited} ms; resending{self._link_note()}",
+                    "warning",
+                )
+            if self.e.job is not None and not last:
                 self.e.job["resends"] = self.e.job.get("resends", 0) + 1
         return -1
 
@@ -557,14 +621,16 @@ class _Session:
                 chunk = pkg.image[sent : sent + length]
                 chunk += b"\xff" * (length - len(chunk))
                 f = self.frame(p.DATA, len(pkg.dat) + sent, chunk)
-                rc = self.exchange(f, p.DATA_RESEND_MS, p.DATA_TRIES)
+                rc = self.exchange(f, waits_ms=p.data_resend_schedule_ms())
+                link = self._link_stats(first_try=self.tries == 1)
                 if rc != 0:
                     raise RuntimeError(f"image @{sent}: " + (p.nack_text(rc) if rc > 0 else "no answer after every retry"))
                 if self.reply.offset != f.offset + length:
                     raise RuntimeError(f"target confirmed offset {self.reply.offset}, expected {f.offset + length}")
                 sent = min(total, sent + length)
                 elapsed = max(1e-3, time.monotonic() - t0)
-                e._job(sent=sent, percent=int(sent * 100 / total), bytes_per_s=int(sent / elapsed))
+                e._job(sent=sent, percent=int(sent * 100 / total), bytes_per_s=int(sent / elapsed), **link)
+            e._log(self._link_summary(time.monotonic() - t0, total))
 
             e._job(state="validating")
             rc = self.exchange(self.frame(p.FINISH), p.FINISH_ACK_TIMEOUT_MS, p.MAX_RETRIES)

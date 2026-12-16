@@ -76,6 +76,23 @@ MAX_RETRIES = 5
 # the contract's total patience (5 x 2 s) through the try count.
 DATA_RESEND_MS = 450
 DATA_TRIES = (DATA_ACK_TIMEOUT_MS * MAX_RETRIES) // DATA_RESEND_MS + 1
+# The target ACKs about 1-2 ms after a DATA frame ends and the ACK lasts ~4 ms,
+# so after ~30 ms of silence it is not coming: resend then, and back off
+# (30, 60, 120, 240, then DATA_RESEND_MS) in case the target is busy writing
+# flash. Total patience stays the contract's 5 x 2 s.
+DATA_FIRST_RESEND_MS = 30
+
+
+def data_resend_schedule_ms() -> list:
+    """Per-try ACK waits for one DATA frame, in ms; they add up to the full patience."""
+    patience = DATA_ACK_TIMEOUT_MS * MAX_RETRIES
+    waits, total, w = [], 0, min(DATA_FIRST_RESEND_MS, DATA_RESEND_MS)
+    while total < patience:
+        waits.append(w)
+        total += w
+        w = min(DATA_RESEND_MS, w * 2)
+    return waits
+
 # After an ACK the target writes flash and re-arms RX (TCXO start included);
 # a frame whose preamble arrives sooner is lost.
 TARGET_TURNAROUND_MS = 10

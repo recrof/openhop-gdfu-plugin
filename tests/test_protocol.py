@@ -47,6 +47,13 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(p.start_payload(4, 0, 0, 0x1234), bytes([4, 0, 0, 0]) + bytes(8) + b"\x34\x12\x00\x00")
         self.assertEqual(p.DATA_TRIES, 23)
 
+    def test_data_resend_schedule_backs_off_and_keeps_patience(self):
+        waits = p.data_resend_schedule_ms()
+        self.assertEqual(waits[:5], [30, 60, 120, 240, 450])
+        self.assertTrue(all(w == p.DATA_RESEND_MS for w in waits[4:]))
+        self.assertGreaterEqual(sum(waits), p.DATA_ACK_TIMEOUT_MS * p.MAX_RETRIES)
+        self.assertLess(sum(waits) - waits[-1], p.DATA_ACK_TIMEOUT_MS * p.MAX_RETRIES)
+
     def test_target_id_parsing(self):
         self.assertEqual(p.parse_target_id("gdfu:1A2B3C4D"), 0x1A2B3C4D)
         self.assertEqual(p.parse_target_id("0x00000001"), 1)

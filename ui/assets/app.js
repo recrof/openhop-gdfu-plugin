@@ -38,6 +38,21 @@ function signalBars(rssi) {
   const lit = rssi == null ? 0 : rssi > -70 ? 4 : rssi > -85 ? 3 : rssi > -100 ? 2 : 1;
   return `<span class="gdfu-signal" aria-hidden="true">${[1, 2, 3, 4].map((i) => `<i class="${i <= lit ? 'on' : ''}"></i>`).join('')}</span>`;
 }
+// Link quality during a transfer, with a hint when the numbers point at a cause.
+function linkHtml(job) {
+  if (!job.frames) return '';
+  const lossPct = Math.round((job.lost_frames * 100) / job.frames);
+  const parts = [`${lossPct}% of frames resent`];
+  if (job.ack_rssi != null) parts.push(`answers at ${Math.round(job.ack_rssi)} dBm (weakest ${Math.round(job.ack_rssi_min)})`);
+  if (job.crc_errors) parts.push(`${job.crc_errors} garbled`);
+  let hint = '';
+  if (lossPct >= 10) {
+    if (job.ack_rssi != null && job.ack_rssi > -40) hint = 'Strong signal but frames are lost: the radios are probably too close and overloading each other. Move them a few metres apart or lower the TX power.';
+    else if (job.ack_rssi != null && job.ack_rssi < -95) hint = 'Weak signal: check both antennas, raise the TX power or move the radios closer.';
+    else if (job.crc_errors > job.lost_frames / 2) hint = 'Many answers arrive garbled: likely interference or overload rather than range.';
+  }
+  return `<div class="gdfu-muted gdfu-small">Link: ${esc(parts.join(' · '))}</div>${hint ? `<p class="gdfu-warn-text gdfu-small" style="margin:0">${esc(hint)}</p>` : ''}`;
+}
 function setHtml(id, html) {
   if (state.rendered[id] === html) return false;
   state.rendered[id] = html;
@@ -461,6 +476,7 @@ function renderFlash(s) {
           <span>${fmtBytes(job.sent)} of ${fmtBytes(job.total)} · ${job.percent}%</span>
           <span>${job.bytes_per_s ? `${fmtBytes(job.bytes_per_s)}/s` : ''}${job.resends ? ` · ${job.resends} resends` : ''}${running && job.bytes_per_s && job.total > job.sent ? ` · ${fmtDuration((job.total - job.sent) / job.bytes_per_s)} left` : ''}</span>
         </div>
+        ${linkHtml(job)}
         ${job.error ? `<p class="${job.state === 'unconfirmed' ? 'gdfu-warn-text' : 'gdfu-err-text'} gdfu-small" style="margin:0">${esc(job.error)}</p>` : ''}
         ${job.state === 'failed' || job.state === 'cancelled' ? '<p class="gdfu-muted gdfu-small" style="margin:0">If START was accepted, the target is in its bootloader without an application. It keeps beaconing; flash it again.</p>' : ''}
       </div>`

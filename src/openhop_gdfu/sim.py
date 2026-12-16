@@ -120,6 +120,7 @@ class SimRadio:
         self.tx_dbm = 10
         self._next_beacon = 0.0
         self.sent = []
+        self.crc_errors = 0
 
     @property
     def is_open(self):
@@ -153,8 +154,12 @@ class SimRadio:
             if t.loss and random.random() < t.loss:  # nosec B311 - simulation only
                 continue
             reply = t.handle(f)
-            if reply is not None and not (t.loss and random.random() < t.loss):  # nosec B311
-                self._rx.put(reply.encode())
+            if reply is None:
+                continue
+            if t.loss and random.random() < t.loss:  # nosec B311
+                self.crc_errors += random.random() < 0.5  # nosec B311 - some losses arrive garbled
+                continue
+            self._rx.put(reply.encode())
 
     def recv(self, timeout_s, want_rssi=False):
         self._cancel.clear()

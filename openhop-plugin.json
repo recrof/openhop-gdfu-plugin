@@ -2,7 +2,7 @@
   "schema": 1,
   "id": "gdfu.updater",
   "name": "GDFU Updater",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "description": "Flash nRF52 targets running the GDFU bootloader over GFSK, using the repeater's own SX1262. The repeater stops repeating only while GDFU mode is on, and gets its radio back automatically.",
   "runtime": {
     "type": "python",
