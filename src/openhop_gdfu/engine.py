@@ -1,0 +1,618 @@
+"""GDFU mode: who holds the radio, what it hears, and the transfer itself.
+
+Modes: off -> entering -> ready (listening for beacons) <-> flashing -> leaving -> off.
+While the mode is anything but "off" the repeater is not repeating, so the
+mode ends on its own: after idle_timeout_minutes with no one watching the page,
+after max_session_minutes in any case, and whenever the plugin stops.
+A transfer in progress holds the mode open until it ends; it is never cut
+short by a timer, because START has already erased the target's application.
+"""
+
+from __future__ import annotations
+
+import collections
+import logging
+import secrets
+import threading
+import time
+from typing import Callable, Optional
+
+from . import protocol as p
+from .firmware import FirmwarePackage
+from .radio import RadioError
+from .takeover import Takeover, TakeoverError
+
+log = logging.getLogger("gdfu.engine")
+
+TARGET_STALE_S = 30  # six missed beacons
+FINISH_PROBE_S = 2 * p.BEACON_INTERVAL_MS / 1000  # beacons to wait for after an unanswered FINISH
+LISTEN_SLICE_S = 0.5
+
+
+class FinishUnconfirmed(Exception):
+    """Every byte confirmed, FINISH unanswered, bootloader silent: probably booted."""
+
+
+class Cancelled(Exception):
+    pass
+
+
+class GdfuEngine:
+    def __init__(
+        self,
+        settings: dict,
+        takeover: Takeover,
+        radio_factory: Callable[[dict], object],
+        on_change: Optional[Callable[[], None]] = None,
+    ):
+        self.settings = settings
+        self.takeover = takeover
+        self.takeover.on_note = self._log
+        self.radio_factory = radio_factory
+        self.on_change = on_change or (lambda: None)
+        self.radio = None
+        self.mode = "off"
+        self.error: Optional[str] = None
+        self.profile = int(settings.get("default_profile", p.DEFAULT_PROFILE))
+        self.tx_power = int(settings.get("default_tx_power", p.TX_POWER_DEFAULT))
+        self.targets: dict[int, dict] = {}
+        self.job: Optional[dict] = None
+        self.entered_at: Optional[float] = None
+        self.last_activity = time.time()
+        self.logs = collections.deque(maxlen=300)
+        self._lock = threading.RLock()
+        self._radio_lock = threading.Lock()
+        self._stop_listen = threading.Event()
+        self._cancel_job = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._watchdog = threading.Thread(target=self._watchdog_loop, name="gdfu-watchdog", daemon=True)
+        self._watchdog.start()
+
+    # -- bookkeeping ------------------------------------------------------
+
+    def _log(self, text: str, level: str = "info") -> None:
+        self.logs.append({"t": time.time(), "level": level, "msg": text})
+        getattr(log, level if level in ("info", "warning", "error") else "info")(text)
+
+    def touch(self) -> None:
+        self.last_activity = time.time()
+
+    def _set_mode(self, mode: str) -> None:
+        self.mode = mode
+        self.on_change()
+
+    def _spawn(self, fn, name):
+        t = threading.Thread(target=fn, name=name, daemon=True)
+        self._threads.append(t)
+        t.start()
+        return t
+
+    @property
+    def idle_timeout_s(self) -> float:
+        return max(1.0, float(self.settings.get("idle_timeout_minutes", 10))) * 60
+
+    @property
+    def max_session_s(self) -> float:
+        return max(5.0, float(self.settings.get("max_session_minutes", 60))) * 60
+
+    def deadline(self) -> Optional[float]:
+        if self.mode not in ("ready", "flashing") or self.entered_at is None:
+            return None
+        return min(self.last_activity + self.idle_timeout_s, self.entered_at + self.max_session_s)
+
+    def status(self) -> dict:
+        now = time.time()
+        with self._lock:
+            targets = [
+                {
+                    **t,
+                    "id": p.format_target_id(t["target_id"]),
+                    "board": p.board_label(t["board_id"]),
+                    "age_s": round(now - t["last_seen"], 1),
+                    "stale": now - t["last_seen"] > TARGET_STALE_S,
+                }
+                for t in sorted(self.targets.values(), key=lambda r: -r["last_seen"])
+            ]
+            return {
+                "mode": self.mode,
+                "error": self.error,
+                "profile": self.profile,
+                "profiles": list(p.PROFILES.values()),
+                "tx_power": self.tx_power,
+                "tx_power_range": [p.TX_POWER_MIN, p.TX_POWER_MAX],
+                "entered_at": self.entered_at,
+                "deadline": self.deadline(),
+                "idle_timeout_s": self.idle_timeout_s,
+                "hard_deadline": (self.entered_at + self.max_session_s) if self.entered_at and self.mode in ("ready", "flashing") else None,
+                "takeover": {
+                    "phase": self.takeover.phase,
+                    "note": self.takeover.status_note,
+                },
+                "simulate": bool(self.settings.get("simulate")),
+                "targets": targets,
+                "job": dict(self.job) if self.job else None,
+                "log": list(self.logs)[-80:],
+                "now": now,
+            }
+
+    # -- mode -------------------------------------------------------------
+
+    def enter(self, bearer: str, profile: Optional[int] = None, tx_power: Optional[int] = None) -> None:
+        with self._lock:
+            if self.mode != "off":
+                raise TakeoverError(f"GDFU mode is already {self.mode}")
+            self._apply_settings(profile, tx_power)
+            self.error = None
+            self._set_mode("entering")
+        self._spawn(lambda: self._enter(bearer), "gdfu-enter")
+
+    def _enter(self, bearer: Optional[str], resume_state: Optional[dict] = None) -> None:
+        try:
+            if self.settings.get("simulate"):
+                hw = {"radio_type": "simulated"}
+                self._log("Simulation: the repeater's radio is not touched")
+            elif resume_state is not None:
+                hw = self.takeover.resume_entry(resume_state)
+            else:
+                hw = self.takeover.acquire(bearer)
+            radio = self.radio_factory(hw)
+            radio.open()
+            radio.configure(p.PROFILES[self.profile]["freq_hz"], self.tx_power)
+            self.radio = radio
+            self.entered_at = time.time()
+            self.touch()
+            self._log(
+                f"GDFU mode on: listening on {p.PROFILES[self.profile]['label']} at {self.tx_power} dBm. "
+                "The repeater is not repeating until GDFU mode ends."
+            )
+            self._stop_listen.clear()
+            self._set_mode("ready")
+            self._spawn(self._listen_loop, "gdfu-listen")
+        except Exception as exc:  # noqa: BLE001 - every failure must end in "off"
+            self.error = str(exc)
+            self._log(f"Could not start GDFU mode: {exc}", "error")
+            self._close_radio()
+            if not self.settings.get("simulate"):
+                self.takeover.release(reason="entry failed")
+            self.entered_at = None
+            self._set_mode("off")
+
+    def exit(self, reason: str = "requested", force: bool = False) -> None:
+        # A transfer that has just ended is still tidying up (re-tuning to listen) for a
+        # moment before the mode drops back to "ready"; wait for that instead of refusing.
+        deadline = time.monotonic() + 3.0
+        while (
+            self.mode == "flashing"
+            and (self.job or {}).get("state") in ("done", "unconfirmed", "failed", "cancelled")
+            and time.monotonic() < deadline
+        ):
+            time.sleep(0.02)
+        with self._lock:
+            if self.mode == "flashing" and not force:
+                raise TakeoverError("a transfer is running; cancel it first")
+            if self.mode in ("off", "leaving"):
+                return
+            if self.mode == "entering":
+                raise TakeoverError("GDFU mode is still starting; wait for it")
+            self._set_mode("leaving")
+        self._spawn(lambda: self._leave(reason), "gdfu-leave")
+
+    def _leave(self, reason: str, wait: bool = True) -> None:
+        self._cancel_job.set()
+        self._stop_listen.set()
+        if self.radio is not None:
+            try:
+                self.radio.cancel()
+            except Exception:  # noqa: BLE001
+                pass
+        for t in list(self._threads):
+            if t is not threading.current_thread() and t.name in ("gdfu-listen", "gdfu-flash"):
+                t.join(timeout=15 if wait else 1.5)
+        self._threads = [t for t in self._threads if t.is_alive()]
+        self._close_radio()
+        self._log(f"GDFU mode ending ({reason})")
+        if not self.settings.get("simulate"):
+            self.takeover.release(reason=reason, wait=wait)
+        self.entered_at = None
+        with self._lock:
+            self.targets.clear()
+        self._set_mode("off")
+
+    def _close_radio(self) -> None:
+        radio, self.radio = self.radio, None
+        if radio is not None:
+            with self._radio_lock:
+                try:
+                    radio.close()
+                except Exception:  # noqa: BLE001
+                    log.warning("radio close failed", exc_info=True)
+
+    def shutdown(self) -> None:
+        """SIGTERM: give the radio back without waiting for the repeater to restart."""
+        if self.mode in ("ready", "flashing", "leaving"):
+            self._leave("plugin stopping", wait=False)
+
+    def recover(self) -> None:
+        """At start-up, finish whatever an earlier process left half done."""
+        if self.settings.get("simulate"):
+            return
+        state = self.takeover.load()
+        if not state:
+            return
+        phase = state.get("phase")
+        age = time.time() - float(state.get("started_at") or 0)
+        if phase == "entering" and age < 300:
+            self._log("Resuming GDFU mode entry (the plugin was restarted while the repeater restarted)")
+            self._set_mode("entering")
+            self._spawn(lambda: self._enter(None, resume_state=state), "gdfu-enter")
+            return
+        self._log(f"Found an unfinished GDFU session ({phase}); giving the radio back to the repeater")
+        self._set_mode("leaving")
+
+        def restore():
+            for attempt in range(20):
+                if self.takeover.release(reason="recovered after plugin restart"):
+                    break
+                time.sleep(min(60, 5 * (attempt + 1)))
+            self._set_mode("off")
+
+        self._spawn(restore, "gdfu-recover")
+
+    def _apply_settings(self, profile, tx_power) -> None:
+        if profile is not None:
+            profile = int(profile)
+            if profile not in p.PROFILES:
+                raise ValueError("unknown profile")
+            self.profile = profile
+        if tx_power is not None:
+            tx_power = int(tx_power)
+            if not p.TX_POWER_MIN <= tx_power <= p.TX_POWER_MAX:
+                raise ValueError(f"TX power must be {p.TX_POWER_MIN}-{p.TX_POWER_MAX} dBm")
+            self.tx_power = tx_power
+
+    def update_settings(self, profile=None, tx_power=None) -> None:
+        with self._lock:
+            if self.mode == "flashing":
+                raise TakeoverError("a transfer is running")
+            old_profile = self.profile
+            self._apply_settings(profile, tx_power)
+            if self.mode == "ready" and self.radio is not None:
+                with self._radio_lock:
+                    self.radio.configure(p.PROFILES[self.profile]["freq_hz"], self.tx_power)
+                if self.profile != old_profile:
+                    self.targets.clear()
+                self._log(f"Now on {p.PROFILES[self.profile]['label']} at {self.tx_power} dBm")
+            self.on_change()
+
+    # -- listening --------------------------------------------------------
+
+    def _listen_loop(self) -> None:
+        faults = 0
+        while not self._stop_listen.is_set():
+            if self.mode != "ready" or self.radio is None:
+                time.sleep(0.1)
+                continue
+            try:
+                with self._radio_lock:
+                    got = self.radio.recv(LISTEN_SLICE_S, want_rssi=True)
+                faults = 0
+            except (RadioError, OSError) as exc:
+                faults += 1
+                if faults in (1, 10):
+                    self._log(f"Radio fault while listening: {exc}", "warning")
+                if faults % 3 == 0:
+                    try:
+                        with self._radio_lock:
+                            self.radio.configure(p.PROFILES[self.profile]["freq_hz"], self.tx_power)
+                    except Exception:  # noqa: BLE001
+                        pass
+                time.sleep(0.5)
+                continue
+            if not got:
+                continue
+            raw, rssi = got
+            try:
+                f = p.decode(raw)
+            except p.FrameError:
+                continue
+            if f.type == p.BEACON and f.target_id:
+                self._note_beacon(f, rssi)
+
+    def _note_beacon(self, f: p.Frame, rssi) -> None:
+        now = time.time()
+        board = f.payload[0] if f.payload else 0
+        with self._lock:
+            row = self.targets.get(f.target_id)
+            if row is None:
+                row = self.targets[f.target_id] = {
+                    "target_id": f.target_id,
+                    "first_seen": now,
+                    "count": 0,
+                    "best_rssi": rssi,
+                }
+                self._log(
+                    f"Heard GDFU target {p.format_target_id(f.target_id)} ({p.board_label(board)})"
+                    + (f" at {rssi:.0f} dBm" if rssi is not None else "")
+                )
+            row.update(board_id=board, profile=f.profile, rssi=rssi, last_seen=now)
+            row["count"] += 1
+            if rssi is not None and (row.get("best_rssi") is None or rssi > row["best_rssi"]):
+                row["best_rssi"] = rssi
+        self.on_change()
+
+    def clear_targets(self) -> None:
+        with self._lock:
+            self.targets.clear()
+
+    # -- flashing ---------------------------------------------------------
+
+    def flash(self, target_id: int, pkg: FirmwarePackage, firmware_id: str = "") -> None:
+        with self._lock:
+            if self.mode != "ready":
+                raise TakeoverError("enter GDFU mode first" if self.mode == "off" else f"GDFU mode is {self.mode}")
+            self._cancel_job.clear()
+            self.job = {
+                "state": "starting",
+                "target_id": p.format_target_id(target_id),
+                "firmware": pkg.name,
+                "firmware_id": firmware_id,
+                "kind": pkg.kind,
+                "sent": 0,
+                "total": len(pkg.image),
+                "percent": 0,
+                "bytes_per_s": 0,
+                "resends": 0,
+                "started_at": time.time(),
+                "finished_at": None,
+                "error": None,
+            }
+            self._set_mode("flashing")
+        self._spawn(lambda: self._flash(target_id, pkg), "gdfu-flash")
+
+    def cancel(self) -> None:
+        self._cancel_job.set()
+        if self.radio is not None:
+            self.radio.cancel()
+
+    def _job(self, **kw) -> None:
+        with self._lock:
+            if self.job is not None:
+                self.job.update(kw)
+        self.on_change()
+
+    def _flash(self, target_id: int, pkg: FirmwarePackage) -> None:
+        session = _Session(self, target_id)
+        try:
+            with self._radio_lock:
+                # A known chip state, as GDFU Updater does before every session.
+                self.radio.configure(p.PROFILES[self.profile]["freq_hz"], self.tx_power)
+                session.run(pkg)
+            self._job(state="done", finished_at=time.time(), percent=100)
+            self._log(f"FINISH acknowledged: {p.format_target_id(target_id)} is booting {pkg.name}")
+            with self._lock:
+                self.targets.pop(target_id, None)  # its beacon predates the new image
+        except FinishUnconfirmed as exc:
+            self._job(state="unconfirmed", finished_at=time.time(), percent=100, error=str(exc))
+            self._log(str(exc), "warning")
+            with self._lock:
+                self.targets.pop(target_id, None)
+        except Cancelled:
+            self._job(state="cancelled", finished_at=time.time())
+            self._log("Transfer cancelled", "warning")
+        except Exception as exc:  # noqa: BLE001
+            self._job(state="failed", finished_at=time.time(), error=str(exc))
+            self._log(f"Transfer failed: {exc}", "error")
+        finally:
+            self.touch()
+            if self.mode == "flashing":
+                try:
+                    with self._radio_lock:
+                        self.radio.configure(p.PROFILES[self.profile]["freq_hz"], self.tx_power)
+                except Exception:  # noqa: BLE001
+                    pass
+                self._set_mode("ready")
+
+    # -- watchdog ---------------------------------------------------------
+
+    def _watchdog_loop(self) -> None:
+        renew_at = 0.0
+        while True:
+            time.sleep(1.0)
+            try:
+                if self.mode == "ready":
+                    now = time.time()
+                    if now - self.last_activity > self.idle_timeout_s:
+                        self._log("Nobody has had the GDFU page open; ending GDFU mode", "warning")
+                        self.exit("idle timeout")
+                    elif self.entered_at and now - self.entered_at > self.max_session_s:
+                        self._log("GDFU mode reached its maximum length; ending it", "warning")
+                        self.exit("maximum session length")
+                if self.mode in ("ready", "flashing") and time.monotonic() > renew_at:
+                    renew_at = time.monotonic() + 30
+                    if not self.settings.get("simulate"):
+                        self.takeover.renew()
+            except Exception:  # noqa: BLE001
+                log.debug("watchdog", exc_info=True)
+
+
+class _Session:
+    """One stop-and-wait transfer, as GDFU Updater's transport_gdfu.c runs it."""
+
+    def __init__(self, engine: GdfuEngine, target_id: int):
+        self.e = engine
+        self.radio = engine.radio
+        self.target_id = target_id
+        self.profile = engine.profile
+        self.session_id = 0
+        while self.session_id == 0:
+            self.session_id = secrets.randbits(64)
+        self.seq = 0
+        self.answered_at = 0.0
+
+    def _check(self) -> None:
+        if self.e._cancel_job.is_set():
+            raise Cancelled()
+
+    def frame(self, ptype: int, offset: int = 0, payload: bytes = b"") -> p.Frame:
+        f = p.Frame(
+            ptype,
+            profile=self.profile,
+            target_id=self.target_id,
+            session_id=self.session_id,
+            sequence=self.seq,
+            offset=offset,
+            payload=payload,
+        )
+        self.seq += 1
+        return f
+
+    def _exchange_once(self, f: p.Frame, timeout_s: float) -> Optional[p.Frame]:
+        self.radio.send(f.encode())
+        until = time.monotonic() + timeout_s
+        while True:
+            self._check()
+            left = until - time.monotonic()
+            if left <= 0:
+                return None
+            got = self.radio.recv(min(left, 0.2))
+            if not got:
+                continue
+            try:
+                r = p.decode(got[0])
+            except p.FrameError:
+                continue
+            if (
+                r.type in (p.ACK, p.NACK)
+                and r.target_id == f.target_id
+                and r.session_id == f.session_id
+                and r.sequence == f.sequence
+            ):
+                return r
+
+    def exchange(self, f: p.Frame, timeout_ms: int, tries: int) -> int:
+        """0 on ACK, the NACK code (>0), or -1 after every try timed out."""
+        wait = self.answered_at + p.TARGET_TURNAROUND_MS / 1000 - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        for attempt in range(tries):
+            self._check()
+            r = self._exchange_once(f, timeout_ms / 1000)
+            if r is not None:
+                self.answered_at = time.monotonic()
+                self.reply = r
+                return 0 if r.type == p.ACK else max(1, r.offset)
+            if attempt == 0 and tries > 1:
+                ta = getattr(self.radio, "turnaround_ms", None)
+                extra = f" (TX->RX switch took {ta:.1f} ms; the target answers within ~1-2 ms)" if ta is not None else ""
+                self.e._log(f"No answer to {f.type_name} seq {f.sequence}; resending{extra}", "warning")
+            if self.e.job is not None:
+                self.e.job["resends"] = self.e.job.get("resends", 0) + 1
+        return -1
+
+    def run(self, pkg: FirmwarePackage) -> None:
+        e, started = self.e, False
+        try:
+            # START: the target erases before it answers.
+            e._job(state="erasing")
+            start = self.frame(p.START, payload=p.start_payload(pkg.mode, pkg.sd_size, pkg.bl_size, pkg.app_size))
+            start_ms = p.start_ack_timeout_ms(len(pkg.image))
+            e._log(
+                f"START to {p.format_target_id(self.target_id)}: {pkg.kind}, {len(pkg.image)} bytes; "
+                f"the target erases before it answers (allowing {start_ms / 1000:.0f} s)"
+            )
+            busy_until = time.monotonic() + p.SESSION_TIMEOUT_MS / 1000 + 5
+            while True:
+                rc = self.exchange(start, start_ms, p.MAX_RETRIES)
+                if rc != p.NACK_BUSY or time.monotonic() > busy_until:
+                    break
+                e._log("Target is busy with an earlier session; waiting for it to time out", "warning")
+                for _ in range(50):
+                    self._check()
+                    time.sleep(0.1)
+            if rc < 0:
+                raise RuntimeError("no answer to START: is the target in range, in its bootloader, on this profile?")
+            if rc > 0:
+                raise RuntimeError(f"START refused: {p.nack_text(rc)}")
+            started = True
+
+            # SET_TX_POWER: only after this ACK is the link symmetric.
+            rc = self.exchange(
+                self.frame(p.SET_TX_POWER, payload=bytes([e.tx_power])), p.CONTROL_TIMEOUT_MS, p.MAX_RETRIES
+            )
+            if rc != 0:
+                raise RuntimeError(f"SET_TX_POWER {e.tx_power} dBm: {p.nack_text(rc) if rc > 0 else 'no answer'}")
+
+            # Init packet, whole, at offset 0.
+            e._job(state="uploading")
+            rc = self.exchange(self.frame(p.DATA, 0, pkg.dat), p.DATA_RESEND_MS, p.DATA_TRIES)
+            if rc != 0 or self.reply.offset != len(pkg.dat):
+                raise RuntimeError(
+                    "init packet: "
+                    + (p.nack_text(rc) if rc > 0 else "no answer" if rc < 0 else "target confirmed the wrong offset")
+                )
+
+            total, sent, t0 = len(pkg.image), 0, time.monotonic()
+            while sent < total:
+                length = p.data_chunk_len(total - sent)
+                chunk = pkg.image[sent : sent + length]
+                chunk += b"\xff" * (length - len(chunk))
+                f = self.frame(p.DATA, len(pkg.dat) + sent, chunk)
+                rc = self.exchange(f, p.DATA_RESEND_MS, p.DATA_TRIES)
+                if rc != 0:
+                    raise RuntimeError(f"image @{sent}: " + (p.nack_text(rc) if rc > 0 else "no answer after every retry"))
+                if self.reply.offset != f.offset + length:
+                    raise RuntimeError(f"target confirmed offset {self.reply.offset}, expected {f.offset + length}")
+                sent = min(total, sent + length)
+                elapsed = max(1e-3, time.monotonic() - t0)
+                e._job(sent=sent, percent=int(sent * 100 / total), bytes_per_s=int(sent / elapsed))
+
+            e._job(state="validating")
+            rc = self.exchange(self.frame(p.FINISH), p.FINISH_ACK_TIMEOUT_MS, p.MAX_RETRIES)
+            if rc == 0:
+                started = False  # the target has rebooted: nothing to abort
+                return
+            if rc in (p.NACK_IMAGE_CRC, p.NACK_IMAGE_META, p.NACK_NOT_GFSK_BOOTLOADER):
+                started = False  # the target has already recovered
+            if rc < 0 and self._bootloader_gone():
+                # Every byte was confirmed and FINISH went unanswered. A target that
+                # activated the image ACKs and reboots at once, so a lost ACK looks
+                # exactly like this; its bootloader beacon not coming back says it booted.
+                started = False
+                raise FinishUnconfirmed(
+                    "FINISH was not acknowledged, but the target stopped beaconing: "
+                    "it most likely booted the new firmware. Check the node."
+                )
+            raise RuntimeError(f"FINISH: {p.nack_text(rc) if rc > 0 else 'no answer'}")
+        finally:
+            if started:
+                self._abort()
+
+    def _bootloader_gone(self) -> bool:
+        """Listen for the target's bootloader beacon; True if it stays silent."""
+        self.e._job(state="checking")
+        self.e._log("No answer to FINISH; listening for the target's bootloader beacon", "warning")
+        # A target that never heard FINISH keeps its session open and only starts
+        # beaconing again once that session times out, so listen past that point.
+        now = time.monotonic()
+        until = max(now + FINISH_PROBE_S, self.answered_at + p.SESSION_TIMEOUT_MS / 1000 + FINISH_PROBE_S)
+        while time.monotonic() < until:
+            self._check()
+            got = self.radio.recv(min(0.2, max(0.0, until - time.monotonic())))
+            if not got:
+                continue
+            try:
+                r = p.decode(got[0])
+            except p.FrameError:
+                continue
+            if r.type == p.BEACON and r.target_id == self.target_id:
+                return False
+        return True
+
+    def _abort(self) -> None:
+        """Best effort, so the target need not wait out its 30 s session timeout."""
+        try:
+            self.e._cancel_job.clear()
+            self.radio.send(self.frame(p.ABORT).encode())
+            self.e._log("Sent ABORT; the target returns to its bootloader with no application", "warning")
+        except Exception:  # noqa: BLE001
+            pass

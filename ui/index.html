@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>GDFU Updater · openHop</title>
+    <link rel="icon" href="/favicon.ico">
+    <script>
+      // The dashboard's theme, applied before first paint: same cookie and
+      // legacy key as the dashboard's useTheme().
+      (function () {
+        // Assets are relative to /plugins/<id>/: make sure the URL ends in a slash.
+        if (/^\/plugins\/[^/]+$/.test(location.pathname)) {
+          location.replace(location.pathname + '/' + location.search + location.hash);
+        }
+        var id = null;
+        var m = document.cookie.match(/(?:^|;\s*)openhop_theme=([^;]+)/);
+        if (m) id = decodeURIComponent(m[1]);
+        if (!id) { try { id = localStorage.getItem('theme-preference'); } catch (e) {} }
+        if (!id) id = window.matchMedia && matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+        var html = document.documentElement;
+        html.dataset.theme = id;
+        html.classList.toggle('dark', id !== 'light');
+      })();
+    </script>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Noto+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="assets/gdfu.css">
+    <script type="module" src="assets/app.js"></script>
+  </head>
+  <body>
+    <div id="app">
+      <header class="gdfu-topbar">
+        <a class="gdfu-back" href="/" title="Back to the dashboard">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true"><path d="M15 18l-6-6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <span class="gdfu-back-label">Dashboard</span>
+        </a>
+        <div class="gdfu-brand">
+          <img src="assets/icon.svg" alt="" width="22" height="22">
+          <span>GDFU Updater</span>
+        </div>
+        <span id="mode-pill" class="gdfu-pill">…</span>
+      </header>
+      <main class="ui-app-main">
+        <div class="ui-page gdfu-page">
+          <div class="ui-page-header">
+            <div>
+              <h1 class="ui-page-title">GDFU Updater</h1>
+              <p class="ui-page-description">
+                Flash nRF52 nodes running the GDFU bootloader over GFSK with this repeater's own radio.
+                While GDFU mode is on, the repeater does not repeat.
+              </p>
+            </div>
+            <div class="cfg-heading-actions" id="mode-actions"></div>
+          </div>
+          <div id="banner"></div>
+          <div class="gdfu-grid">
+            <section class="glass-card ui-card-padding" id="card-radio"></section>
+            <section class="glass-card ui-card-padding" id="card-targets"></section>
+            <section class="glass-card ui-card-padding" id="card-firmware"></section>
+            <section class="glass-card ui-card-padding" id="card-flash"></section>
+            <section class="glass-card ui-card-padding gdfu-span" id="card-log"></section>
+          </div>
+        </div>
+      </main>
+      <div id="modal-root"></div>
+    </div>
+    <noscript>GDFU Updater needs JavaScript.</noscript>
+  </body>
+</html>

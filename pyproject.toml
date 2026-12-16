@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "openhop-gdfu-plugin"
+version = "0.1.2"
+description = "openHop Repeater plugin: flash remote nRF52 GDFU targets over GFSK with the repeater's SX1262"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+  "openhop_core[hardware]>=1.1.4; sys_platform == 'linux'",
+]
+
+[project.urls]
+Homepage = "https://github.com/recrof/openhop-gdfu-plugin"
+
+[project.scripts]
+openhop-gdfu = "openhop_gdfu.service:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+packages = ["openhop_gdfu"]
+
+[tool.setuptools.data-files]
+"share/openhop/plugins/gdfu.updater" = ["openhop-plugin.json"]
+"share/openhop/plugins/gdfu.updater/ui" = ["ui/index.html"]
+"share/openhop/plugins/gdfu.updater/ui/assets" = ["ui/assets/app.js", "ui/assets/gdfu.css", "ui/assets/icon.svg"]

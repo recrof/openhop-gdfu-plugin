@@ -1,0 +1,631 @@
+// GDFU Updater: the plugin page. Plain ES module, no build step.
+//
+// Styling is the dashboard's own: its built stylesheet is located from the
+// repeater's index.html and loaded here, so glass-card, btn-*, cfg-*, modal-*
+// and the active theme look exactly as they do in the dashboard.
+
+const PLUGIN_ID = decodeURIComponent(location.pathname.split('/')[2] || 'gdfu.updater');
+const TOKEN_KEY = 'pymc_jwt_token';
+const $ = (sel, root = document) => root.querySelector(sel);
+
+const state = {
+  base: null,
+  status: null,
+  hardware: null,
+  hardwareAt: 0,
+  firmware: [],
+  selectedTarget: null,
+  selectedFirmware: null,
+  busy: false,
+  apiError: null,
+  draft: { profile: null, tx_power: null },
+  rendered: {},
+};
+
+// ---------------------------------------------------------------- helpers
+
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+}
+const fmtBytes = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(2)} MB` : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`);
+const fmtTime = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+function fmtDuration(s) {
+  s = Math.max(0, Math.round(s));
+  const m = Math.floor(s / 60);
+  return m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m}:${String(s % 60).padStart(2, '0')}`;
+}
+function signalBars(rssi) {
+  const lit = rssi == null ? 0 : rssi > -70 ? 4 : rssi > -85 ? 3 : rssi > -100 ? 2 : 1;
+  return `<span class="gdfu-signal" aria-hidden="true">${[1, 2, 3, 4].map((i) => `<i class="${i <= lit ? 'on' : ''}"></i>`).join('')}</span>`;
+}
+function setHtml(id, html) {
+  if (state.rendered[id] === html) return false;
+  state.rendered[id] = html;
+  const el = document.getElementById(id);
+  // Keep a focused control (open select, typing) from being replaced under the user.
+  if (el.contains(document.activeElement) && document.activeElement.matches('select, input')) return false;
+  el.innerHTML = html;
+  return true;
+}
+
+// ------------------------------------------------------------ dashboard look
+
+async function loadDashboardStyles() {
+  try {
+    const html = await (await fetch('/', { cache: 'no-store' })).text();
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const links = [...doc.querySelectorAll('link[rel="stylesheet"][href*="/assets/"]')];
+    const own = $('link[href$="gdfu.css"]');
+    for (const l of links) {
+      const link = document.createElement('link');
+      link.rel = 'stylesheet';
+      link.href = l.getAttribute('href');
+      document.head.insertBefore(link, own);
+    }
+  } catch {
+    // Fallback colours in gdfu.css keep the page readable.
+  }
+}
+
+// --------------------------------------------------------------------- API
+
+function token() {
+  try {
+    return localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+async function discoverApi() {
+  const override = new URLSearchParams(location.search).get('api');
+  if (override) return override.replace(/\/$/, '');
+  const res = await fetch(`/api/plugins/runtime?id=${encodeURIComponent(PLUGIN_ID)}`, {
+    headers: { Authorization: `Bearer ${token()}` },
+  });
+  if (res.status === 401) throw new Error('signin');
+  const body = await res.json().catch(() => ({}));
+  const runtime = body.runtime || body.data?.runtime || {};
+  if (!runtime.api_port) throw new Error('The GDFU Updater service is not running. Start it under System → Plugins.');
+  if (runtime.public_api_url) return runtime.public_api_url.replace(/\/$/, '');
+  return `${location.protocol}//${location.hostname}:${runtime.api_port}`;
+}
+
+async function api(method, path, body, extraHeaders = {}) {
+  const headers = { Authorization: `Bearer ${token()}`, ...extraHeaders };
+  if (document.visibilityState === 'visible') headers['X-GDFU-Visible'] = '1';
+  let payload = body;
+  if (body !== undefined && !(body instanceof ArrayBuffer)) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(body);
+  }
+  const res = await fetch(state.base + path, { method, headers, body: payload });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.success === false) {
+    const err = new Error(data.error || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return data.data;
+}
+
+async function act(fn) {
+  if (state.busy) return;
+  state.busy = true;
+  render();
+  try {
+    await fn();
+    await refresh();
+  } catch (e) {
+    toast(e.message, 'err');
+  } finally {
+    state.busy = false;
+    render();
+  }
+}
+
+// ------------------------------------------------------------------- modal
+
+function confirmDialog({ title, body, confirm = 'Continue', danger = false }) {
+  return new Promise((resolve) => {
+    const root = $('#modal-root');
+    root.innerHTML = `
+      <div class="${danger ? 'modal-backdrop-heavy' : 'modal-backdrop'}" data-close>
+        <div class="modal-card max-w-lg" role="dialog" aria-modal="true" aria-labelledby="gdfu-dlg-title" style="max-width:32rem">
+          <h3 id="gdfu-dlg-title" class="cfg-section-title" style="margin-bottom:.75rem">${esc(title)}</h3>
+          <div class="gdfu-stack" style="font-size:.875rem">${body}</div>
+          <div class="modal-actions" style="justify-content:flex-end;margin-top:1rem">
+            <button type="button" class="btn-secondary" data-no>Cancel</button>
+            <button type="button" class="${danger ? 'btn-danger' : 'btn-primary'}" data-yes>${esc(confirm)}</button>
+          </div>
+        </div>
+      </div>`;
+    const done = (v) => {
+      root.innerHTML = '';
+      resolve(v);
+    };
+    $('[data-yes]', root).onclick = () => done(true);
+    $('[data-no]', root).onclick = () => done(false);
+    $('[data-close]', root).onclick = (ev) => ev.target === ev.currentTarget && done(false);
+    root.onkeydown = (ev) => ev.key === 'Escape' && done(false);
+    $('[data-yes]', root).focus();
+  });
+}
+
+let toastTimer;
+function toast(msg, tone = 'warn') {
+  state.apiError = { msg, tone };
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    state.apiError = null;
+    render();
+  }, 8000);
+  render();
+}
+
+// ------------------------------------------------------------------ render
+
+const MODE_TEXT = {
+  off: ['GDFU mode off', ''],
+  entering: ['Taking the radio…', 'busy'],
+  ready: ['GDFU mode · listening', 'warn'],
+  flashing: ['GDFU mode · flashing', 'busy'],
+  leaving: ['Returning the radio…', 'busy'],
+};
+
+function render() {
+  const s = state.status;
+  if (!s) return;
+  const [text, tone] = MODE_TEXT[s.mode] || [s.mode, ''];
+  const pill = $('#mode-pill');
+  pill.textContent = s.simulate ? `${text} (simulation)` : text;
+  pill.dataset.tone = tone;
+  renderActions(s);
+  renderBanner(s);
+  renderRadio(s);
+  renderTargets(s);
+  renderFirmware(s);
+  renderFlash(s);
+  renderLog(s);
+}
+
+function hardwareReason() {
+  const hw = state.hardware?.summary;
+  if (!hw) return 'Reading the repeater’s radio configuration…';
+  return hw.supported ? null : `GDFU cannot use this repeater’s radio: ${hw.reason}.`;
+}
+
+function renderActions(s) {
+  let html;
+  const reason = hardwareReason();
+  if (s.mode === 'off') {
+    html = `<button class="btn-primary" data-act="enter" ${reason || state.busy ? 'disabled' : ''} title="${esc(reason || '')}">Enter GDFU mode</button>`;
+  } else if (s.mode === 'ready') {
+    html = `<button class="btn-danger" data-act="exit" ${state.busy ? 'disabled' : ''}>Exit GDFU mode</button>`;
+  } else if (s.mode === 'flashing') {
+    html = `<button class="btn-danger" disabled title="A transfer is running: cancel it first">Exit GDFU mode</button>`;
+  } else {
+    html = `<button class="btn-secondary" disabled>${esc(MODE_TEXT[s.mode]?.[0] || s.mode)}</button>`;
+  }
+  if (setHtml('mode-actions', html)) {
+    $('[data-act="enter"]')?.addEventListener('click', onEnter);
+    $('[data-act="exit"]')?.addEventListener('click', onExit);
+  }
+}
+
+function renderBanner(s) {
+  const parts = [];
+  if (state.apiError) {
+    parts.push(`<div class="gdfu-banner" data-tone="${state.apiError.tone === 'err' ? 'err' : 'warn'}"><span>${esc(state.apiError.msg)}</span></div>`);
+  }
+  if (s.error && s.mode === 'off') {
+    parts.push(`<div class="gdfu-banner" data-tone="err"><span><strong>GDFU mode did not start.</strong> ${esc(s.error)}</span></div>`);
+  }
+  if (s.mode === 'ready' || s.mode === 'flashing') {
+    const hard = s.hard_deadline ? Math.max(0, s.hard_deadline - s.now) : null;
+    const idle = Math.min(s.idle_timeout_s, hard ?? Infinity);
+    const auto =
+      s.mode === 'flashing'
+        ? 'GDFU mode stays on until the transfer ends.'
+        : `If this page is closed, the repeater gets its radio back after ${fmtDuration(idle)}.` +
+          (hard != null && hard > idle ? ` It gets it back in ${fmtDuration(hard)} at the latest.` : '');
+    parts.push(`<div class="gdfu-banner"><span><strong>The mesh is off the air.</strong> This repeater is not repeating while GDFU mode is on. ${auto}</span></div>`);
+  }
+  if (s.mode === 'entering' || s.mode === 'leaving' || s.takeover.phase === 'restoring') {
+    const note = s.takeover.note || (s.mode === 'entering' ? 'Taking the radio from the repeater' : 'Giving the radio back to the repeater');
+    parts.push(`<div class="gdfu-banner" data-tone="info"><span>${esc(note)}… the dashboard may be briefly unreachable while the repeater restarts.</span></div>`);
+  }
+  setHtml('banner', parts.join(''));
+  $('#banner').style.display = parts.length ? '' : 'none';
+}
+
+function profileLabel(p) {
+  return `${p.label}${p.validated ? '' : ' (not yet validated upstream)'}`;
+}
+
+function bandWarning(s) {
+  const mesh = state.hardware?.summary?.mesh_frequency_hz;
+  const prof = s.profiles.find((p) => p.id === Number(state.draft.profile ?? s.profile));
+  if (!mesh || !prof) return '';
+  if (Math.abs(mesh - prof.freq_hz) < 60e6) return '';
+  return `<p class="gdfu-small gdfu-warn-text">This repeater’s mesh runs at ${(mesh / 1e6).toFixed(3)} MHz; its antenna and front end may be poor at ${prof.label}.</p>`;
+}
+
+function renderRadio(s) {
+  const hw = state.hardware?.summary;
+  const method = state.hardware?.method;
+  const profile = state.draft.profile ?? s.profile;
+  const power = state.draft.tx_power ?? s.tx_power;
+  const changed = Number(profile) !== s.profile || Number(power) !== s.tx_power;
+  const locked = s.mode === 'flashing' || s.mode === 'entering' || s.mode === 'leaving';
+  const methodText = {
+    restart: 'Restarts the repeater without its radio on entry and with it on exit (about 20 s each).',
+    lease: 'Borrows the radio through the repeater’s radio lease API: no restart.',
+    simulation: 'Simulation: the radio is never touched.',
+  }[method] || '';
+  const html = `
+    <div class="gdfu-card-head">
+      <div><h2 class="cfg-section-title">Radio</h2>
+      <p class="cfg-section-description">The GDFU link: GFSK 80 kbit/s. The profile must be the one the target’s bootloader was built for.</p></div>
+    </div>
+    <div class="gdfu-stack">
+      <dl class="gdfu-kv">
+        <dt>Repeater radio</dt><dd>${hw ? esc(hw.radio_type || 'none') : '…'}${hw?.mesh_frequency_hz ? ` · mesh at ${(hw.mesh_frequency_hz / 1e6).toFixed(3)} MHz` : ''}</dd>
+        <dt>Hand-off</dt><dd>${esc(methodText) || '…'}</dd>
+        ${hw && !hw.supported ? `<dt>Status</dt><dd class="gdfu-err-text">${esc(hw.reason)}</dd>` : ''}
+      </dl>
+      <div class="gdfu-fields">
+        <div class="gdfu-field"><label for="f-profile">Profile</label>
+          <select id="f-profile" class="cfg-select" ${locked ? 'disabled' : ''}>
+            ${s.profiles.map((p) => `<option value="${p.id}" ${p.id === Number(profile) ? 'selected' : ''}>${p.id} · ${esc(profileLabel(p))}</option>`).join('')}
+          </select></div>
+        <div class="gdfu-field"><label for="f-power">TX power (dBm, both ends)</label>
+          <input id="f-power" class="cfg-input" type="number" min="${s.tx_power_range[0]}" max="${s.tx_power_range[1]}" step="1" value="${esc(power)}" ${locked ? 'disabled' : ''}></div>
+      </div>
+      ${bandWarning(s)}
+      ${s.mode === 'ready' ? `<div class="gdfu-row"><button class="btn-secondary-xs" data-act="apply" ${changed && !state.busy ? '' : 'disabled'}>Apply now</button><span class="gdfu-muted gdfu-small">Changing the profile clears the target list.</span></div>` : '<p class="gdfu-muted gdfu-small">Used when GDFU mode starts.</p>'}
+      <p class="gdfu-muted gdfu-small">Check that the frequency and power are lawful where the repeater is. GDFU’s own minimum is 10 dBm.</p>
+    </div>`;
+  if (setHtml('card-radio', html)) {
+    $('#f-profile')?.addEventListener('change', (e) => {
+      state.draft.profile = Number(e.target.value);
+      state.rendered['card-radio'] = null;
+      render();
+    });
+    $('#f-power')?.addEventListener('change', (e) => {
+      state.draft.tx_power = Number(e.target.value);
+      state.rendered['card-radio'] = null;
+      render();
+    });
+    $('[data-act="apply"]')?.addEventListener('click', () =>
+      act(async () => {
+        await api('POST', '/api/settings', { profile: Number(profile), tx_power: Number(power) });
+        state.draft = { profile: null, tx_power: null };
+      }),
+    );
+  }
+}
+
+function renderTargets(s) {
+  const rows = s.targets;
+  if (state.selectedTarget && !rows.some((t) => t.id === state.selectedTarget) && s.mode !== 'flashing') state.selectedTarget = null;
+  let body;
+  if (s.mode === 'off' || s.mode === 'entering') {
+    body = `<div class="gdfu-empty"><p>Targets are heard only while GDFU mode is on.</p></div>`;
+  } else if (!rows.length) {
+    body = `<div class="gdfu-empty"><p>Listening on ${esc(s.profiles.find((p) => p.id === s.profile)?.label)}…</p>
+      <p class="gdfu-small">A target in its GDFU bootloader beacons every 5 s. Put it there first (on MeshCore: <span class="gdfu-mono">start ota</span>).</p></div>`;
+  } else {
+    body = `<div class="gdfu-scroll"><table class="gdfu-table">
+      <thead><tr><th></th><th>Target</th><th>Board</th><th>Signal</th><th>Heard</th></tr></thead>
+      <tbody>${rows
+        .map(
+          (t) => `<tr class="gdfu-clickable" data-target="${esc(t.id)}" data-selected="${t.id === state.selectedTarget}" data-stale="${t.stale}">
+          <td><input type="radio" name="target" value="${esc(t.id)}" ${t.id === state.selectedTarget ? 'checked' : ''} aria-label="Select ${esc(t.id)}"></td>
+          <td class="gdfu-mono">${esc(t.id)}</td>
+          <td>${esc(t.board)}</td>
+          <td>${signalBars(t.rssi)}${t.rssi != null ? `${t.rssi.toFixed(0)} dBm` : '–'}<div class="gdfu-muted gdfu-small">best ${t.best_rssi != null ? t.best_rssi.toFixed(0) : '–'}</div></td>
+          <td>${t.age_s < 2 ? 'now' : `${Math.round(t.age_s)} s ago`}<div class="gdfu-muted gdfu-small">${t.count}×${t.stale ? ' · gone quiet' : ''}</div></td>
+        </tr>`,
+        )
+        .join('')}</tbody></table></div>`;
+  }
+  const html = `
+    <div class="gdfu-card-head">
+      <div><h2 class="cfg-section-title">Targets</h2>
+      <p class="cfg-section-description">GDFU bootloaders heard on the current profile.</p></div>
+      ${rows.length ? `<button class="btn-secondary-xs" data-act="clear-targets" ${s.mode === 'flashing' ? 'disabled' : ''}>Clear</button>` : ''}
+    </div>${body}`;
+  if (setHtml('card-targets', html)) {
+    document.querySelectorAll('#card-targets tr[data-target]').forEach((tr) =>
+      tr.addEventListener('click', () => {
+        if (state.status?.mode === 'flashing') return;
+        state.selectedTarget = tr.dataset.target;
+        state.rendered['card-targets'] = null;
+        render();
+      }),
+    );
+    $('[data-act="clear-targets"]')?.addEventListener('click', () => act(() => api('POST', '/api/targets/clear')));
+  }
+}
+
+function kindLabel(k) {
+  return { application: 'Application', softdevice_bootloader: 'SoftDevice + bootloader', softdevice: 'SoftDevice', bootloader: 'Bootloader' }[k] || k;
+}
+
+function renderFirmware(s) {
+  const list = state.firmware;
+  if (state.selectedFirmware && !list.some((f) => f.id === state.selectedFirmware)) state.selectedFirmware = null;
+  const rows = list.length
+    ? `<div class="gdfu-scroll"><table class="gdfu-table">
+      <thead><tr><th></th><th>Package</th><th>Image</th><th></th></tr></thead>
+      <tbody>${list
+        .map(
+          (f) => `<tr class="gdfu-clickable" data-fw="${esc(f.id)}" data-selected="${f.id === state.selectedFirmware}">
+          <td><input type="radio" name="fw" value="${esc(f.id)}" ${f.id === state.selectedFirmware ? 'checked' : ''} aria-label="Select ${esc(f.name)}"></td>
+          <td><div style="overflow-wrap:anywhere">${esc(f.name)}</div><div class="gdfu-muted gdfu-small">${esc(kindLabel(f.kind))} · app version ${esc(f.init?.application_version ?? '–')}${f.warnings?.length ? ` · <span class="gdfu-warn-text">${esc(f.warnings[0])}</span>` : ''}</div></td>
+          <td>${fmtBytes(f.image_bytes)}<div class="gdfu-muted gdfu-small gdfu-mono">CRC ${esc(f.crc16)}</div></td>
+          <td><button class="btn-danger-xs" data-del="${esc(f.id)}" ${s.mode === 'flashing' && s.job?.firmware_id === f.id ? 'disabled' : ''} aria-label="Delete ${esc(f.name)}">Delete</button></td>
+        </tr>`,
+        )
+        .join('')}</tbody></table></div>`
+    : `<div class="gdfu-empty"><p>No packages yet.</p></div>`;
+  const html = `
+    <div class="gdfu-card-head">
+      <div><h2 class="cfg-section-title">Firmware</h2>
+      <p class="cfg-section-description">Nordic DFU packages (.zip, the ones MeshCore releases for OTA). Kept on the repeater.</p></div>
+    </div>
+    <div class="gdfu-stack">
+      ${rows}
+      <label class="gdfu-drop" id="fw-drop">
+        <input type="file" id="fw-file" accept=".zip,application/zip" class="gdfu-hidden" multiple>
+        Drop a .zip here or <span style="color:var(--color-primary)">choose a file</span>
+      </label>
+    </div>`;
+  if (setHtml('card-firmware', html)) {
+    document.querySelectorAll('#card-firmware tr[data-fw]').forEach((tr) =>
+      tr.addEventListener('click', (ev) => {
+        if (ev.target.closest('[data-del]')) return;
+        state.selectedFirmware = tr.dataset.fw;
+        state.rendered['card-firmware'] = null;
+        render();
+      }),
+    );
+    document.querySelectorAll('#card-firmware [data-del]').forEach((b) =>
+      b.addEventListener('click', async () => {
+        const f = state.firmware.find((x) => x.id === b.dataset.del);
+        if (await confirmDialog({ title: 'Delete package?', body: `<p>${esc(f?.name)} is removed from the repeater.</p>`, confirm: 'Delete', danger: true }))
+          act(async () => {
+            await api('DELETE', `/api/firmware/${b.dataset.del}`);
+            await loadFirmware();
+          });
+      }),
+    );
+    const input = $('#fw-file');
+    input.addEventListener('change', () => upload([...input.files]));
+    const drop = $('#fw-drop');
+    drop.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      drop.dataset.over = 'true';
+    });
+    drop.addEventListener('dragleave', () => (drop.dataset.over = 'false'));
+    drop.addEventListener('drop', (e) => {
+      e.preventDefault();
+      drop.dataset.over = 'false';
+      upload([...e.dataTransfer.files]);
+    });
+  }
+}
+
+async function upload(files) {
+  for (const file of files) {
+    await act(async () => {
+      const entry = await api('POST', '/api/firmware', await file.arrayBuffer(), {
+        'Content-Type': 'application/zip',
+        'X-Filename': encodeURIComponent(file.name),
+      });
+      await loadFirmware();
+      state.selectedFirmware = entry.id;
+      state.rendered['card-firmware'] = null;
+    });
+  }
+}
+
+function renderFlash(s) {
+  const job = s.job;
+  const target = s.targets.find((t) => t.id === state.selectedTarget);
+  const fw = state.firmware.find((f) => f.id === state.selectedFirmware);
+  let reason = null;
+  if (s.mode === 'off') reason = 'Enter GDFU mode first.';
+  else if (s.mode !== 'ready' && s.mode !== 'flashing') reason = 'Waiting for the radio.';
+  else if (!target) reason = 'Pick a target.';
+  else if (!fw) reason = 'Pick a firmware package.';
+  const running = s.mode === 'flashing' && job && !job.finished_at;
+  const stateText = {
+    starting: 'Starting',
+    erasing: 'Target is erasing its application',
+    uploading: 'Uploading',
+    validating: 'Target is checking the image',
+    checking: 'No answer to FINISH; listening for the target',
+    done: 'Done: the target is booting its new firmware',
+    unconfirmed: 'Probably done: the target went quiet after FINISH',
+    failed: 'Failed',
+    cancelled: 'Cancelled',
+  };
+  const jobHtml = job
+    ? `<div class="gdfu-stack">
+        <div class="gdfu-row" style="justify-content:space-between"><strong>${esc(stateText[job.state] || job.state)}</strong>
+          <span class="gdfu-muted gdfu-small">${esc(job.firmware)} → <span class="gdfu-mono">${esc(job.target_id)}</span></span></div>
+        <div class="gdfu-progress" data-state="${esc(job.state)}" role="progressbar" aria-valuenow="${job.percent}" aria-valuemin="0" aria-valuemax="100"><div style="width:${job.percent}%"></div></div>
+        <div class="gdfu-row gdfu-muted gdfu-small" style="justify-content:space-between">
+          <span>${fmtBytes(job.sent)} of ${fmtBytes(job.total)} · ${job.percent}%</span>
+          <span>${job.bytes_per_s ? `${fmtBytes(job.bytes_per_s)}/s` : ''}${job.resends ? ` · ${job.resends} resends` : ''}${running && job.bytes_per_s && job.total > job.sent ? ` · ${fmtDuration((job.total - job.sent) / job.bytes_per_s)} left` : ''}</span>
+        </div>
+        ${job.error ? `<p class="${job.state === 'unconfirmed' ? 'gdfu-warn-text' : 'gdfu-err-text'} gdfu-small" style="margin:0">${esc(job.error)}</p>` : ''}
+        ${job.state === 'failed' || job.state === 'cancelled' ? '<p class="gdfu-muted gdfu-small" style="margin:0">If START was accepted, the target is in its bootloader without an application. It keeps beaconing; flash it again.</p>' : ''}
+      </div>`
+    : '';
+  const html = `
+    <div class="gdfu-card-head">
+      <div><h2 class="cfg-section-title">Flash</h2>
+      <p class="cfg-section-description">One frame in flight, stop-and-wait. The transfer runs on the repeater; closing this page does not stop it.</p></div>
+    </div>
+    <div class="gdfu-stack">
+      <dl class="gdfu-kv">
+        <dt>Target</dt><dd>${target ? `<span class="gdfu-mono">${esc(target.id)}</span> · ${esc(target.board)}` : '<span class="gdfu-muted">none selected</span>'}</dd>
+        <dt>Package</dt><dd>${fw ? `${esc(fw.name)} · ${fmtBytes(fw.image_bytes)}` : '<span class="gdfu-muted">none selected</span>'}</dd>
+      </dl>
+      <div class="gdfu-row">
+        ${running
+          ? '<button class="btn-danger" data-act="cancel">Cancel transfer</button>'
+          : `<button class="btn-success" data-act="flash" ${reason || state.busy ? 'disabled' : ''} title="${esc(reason || '')}">Flash</button>`}
+        ${reason && !running ? `<span class="gdfu-muted gdfu-small">${esc(reason)}</span>` : ''}
+      </div>
+      ${jobHtml}
+    </div>`;
+  if (setHtml('card-flash', html)) {
+    $('[data-act="flash"]')?.addEventListener('click', () => onFlash(target, fw));
+    $('[data-act="cancel"]')?.addEventListener('click', async () => {
+      if (await confirmDialog({ title: 'Cancel the transfer?', body: '<p>The target is left in its bootloader without an application until a transfer completes.</p>', confirm: 'Cancel transfer', danger: true }))
+        act(() => api('POST', '/api/flash/cancel'));
+    });
+  }
+}
+
+function renderLog(s) {
+  const lines = s.log
+    .slice()
+    .reverse()
+    .map((l) => `<span class="${l.level === 'warning' ? 'w' : l.level === 'error' ? 'e' : ''}">${fmtTime(l.t)}  ${esc(l.msg)}</span>`)
+    .join('\n');
+  setHtml(
+    'card-log',
+    `<div class="gdfu-card-head"><div><h2 class="cfg-section-title">Activity</h2></div>
+     <span class="gdfu-muted gdfu-small">v${esc(s.version)}</span></div>
+     <pre class="code-block gdfu-log">${lines || '<span class="gdfu-muted">Nothing yet.</span>'}</pre>`,
+  );
+}
+
+// ---------------------------------------------------------------- actions
+
+async function onEnter() {
+  const s = state.status;
+  const profile = Number(state.draft.profile ?? s.profile);
+  const tx_power = Number(state.draft.tx_power ?? s.tx_power);
+  const prof = s.profiles.find((p) => p.id === profile);
+  const method = state.hardware?.method;
+  const ok = await confirmDialog({
+    title: 'Take this repeater off the mesh?',
+    danger: true,
+    confirm: 'Enter GDFU mode',
+    body: `
+      <p>While GDFU mode is on, this repeater <strong>does not repeat</strong>: its radio is on ${esc(prof?.label)} in GFSK, listening for GDFU targets.</p>
+      ${method === 'restart' ? '<p>The repeater restarts without its radio now, and restarts with it when GDFU mode ends. The dashboard is unreachable for a few seconds each time.</p>' : ''}
+      <p>The radio goes back to the repeater when you press Exit, after ${Math.round(s.idle_timeout_s / 60)} minutes without this page open, or if the plugin stops.</p>`,
+  });
+  if (!ok) return;
+  act(async () => {
+    await api('POST', '/api/mode/enter', { profile, tx_power });
+    state.draft = { profile: null, tx_power: null };
+  });
+}
+
+async function onExit() {
+  act(() => api('POST', '/api/mode/exit', {}));
+}
+
+async function onFlash(target, fw) {
+  const ok = await confirmDialog({
+    title: `Flash ${fw.name}?`,
+    danger: true,
+    confirm: 'Flash',
+    body: `
+      <dl class="gdfu-kv"><dt>Target</dt><dd class="gdfu-mono">${esc(target.id)} · ${esc(target.board)}</dd>
+      <dt>Package</dt><dd>${esc(kindLabel(fw.kind))}, ${fmtBytes(fw.image_bytes)}</dd></dl>
+      <p>The target <strong>erases its application first</strong>. If the transfer does not finish, the node stays in its GDFU bootloader with no application until a transfer completes.</p>
+      <p class="gdfu-muted">The package must be built for this target’s board; the target checks the CRC but cannot tell a wrong board’s image apart.</p>`,
+  });
+  if (!ok) return;
+  act(() => api('POST', '/api/flash', { target_id: target.id, firmware_id: fw.id }));
+}
+
+// ------------------------------------------------------------------ polling
+
+async function loadFirmware() {
+  state.firmware = await api('GET', '/api/firmware');
+}
+
+async function refresh() {
+  state.status = await api('GET', '/api/status');
+}
+
+async function loadHardware() {
+  state.hardwareAt = Date.now();
+  try {
+    state.hardware = await api('GET', '/api/hardware');
+  } catch (e) {
+    state.hardware = { summary: { supported: false, reason: e.message } };
+  }
+}
+
+function fatal(html) {
+  $('.gdfu-grid').innerHTML = `<section class="glass-card ui-card-padding gdfu-span"><div class="gdfu-empty">${html}</div></section>`;
+  $('#mode-pill').textContent = 'unavailable';
+  $('#mode-pill').dataset.tone = 'err';
+}
+
+async function poll() {
+  let delay = 1000;
+  try {
+    await refresh();
+    render();
+    if (!state.hardware || (state.status.mode === 'off' && Date.now() - state.hardwareAt > 30000)) await loadHardware();
+    if (state.status.mode === 'off') delay = 2500;
+  } catch (e) {
+    if (e.status === 401) {
+      fatal('<p>Your dashboard session has expired.</p><p><a href="/" class="btn-primary" style="display:inline-block;margin-top:.5rem">Sign in again</a></p>');
+      return;
+    }
+    // The repeater restarts during hand-off; the API itself stays up.
+    toast(`Lost contact with the GDFU service (${e.message}); retrying…`);
+    delay = 3000;
+  }
+  setTimeout(poll, document.visibilityState === 'visible' ? delay : Math.max(delay, 10000));
+}
+
+async function main() {
+  await loadDashboardStyles();
+  if (!token()) {
+    fatal('<p>Sign in to the openHop dashboard first.</p><p><a href="/" class="btn-primary" style="display:inline-block;margin-top:.5rem">Open the dashboard</a></p>');
+    return;
+  }
+  try {
+    state.base = await discoverApi();
+  } catch (e) {
+    if (e.message === 'signin') {
+      fatal('<p>Your dashboard session has expired.</p><p><a href="/" class="btn-primary" style="display:inline-block;margin-top:.5rem">Sign in again</a></p>');
+    } else fatal(`<p>${esc(e.message)}</p>`);
+    return;
+  }
+  if (location.protocol === 'https:' && state.base.startsWith('http:')) {
+    fatal(
+      '<p>This page is served over HTTPS but the GDFU service speaks plain HTTP on its own port, which the browser blocks.</p><p class="gdfu-small">Proxy the service through your HTTPS front end and set <span class="gdfu-mono">public_api_url</span> in the plugin settings.</p>',
+    );
+    return;
+  }
+  try {
+    await Promise.all([refresh(), loadFirmware(), loadHardware()]);
+  } catch (e) {
+    if (e.status === 401) {
+      fatal('<p>Your dashboard session has expired.</p><p><a href="/" class="btn-primary" style="display:inline-block;margin-top:.5rem">Sign in again</a></p>');
+      return;
+    }
+    fatal(`<p>Cannot reach the GDFU service at <span class="gdfu-mono">${esc(state.base)}</span>.</p><p class="gdfu-small">${esc(e.message)}. Is port ${esc(new URL(state.base).port)} open to this browser?</p>`);
+    return;
+  }
+  render();
+  setTimeout(poll, 1000);
+  document.addEventListener('visibilitychange', () => document.visibilityState === 'visible' && refresh().then(render).catch(() => {}));
+}
+
+main();

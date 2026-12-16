@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "id": "gdfu.updater",
+  "name": "GDFU Updater",
+  "version": "0.1.2",
+  "description": "Flash nRF52 targets running the GDFU bootloader over GFSK, using the repeater's own SX1262. The repeater stops repeating only while GDFU mode is on, and gets its radio back automatically.",
+  "runtime": {
+    "type": "python",
+    "entrypoint": "openhop-gdfu"
+  },
+  "ui": {
+    "type": "application",
+    "entry": "ui/index.html"
+  },
+  "config": {
+    "defaults": {
+      "api_port": 8020,
+      "api_bind": "0.0.0.0",
+      "public_api_url": "",
+      "repeater_url": "http://127.0.0.1:8000",
+      "takeover": "auto",
+      "idle_timeout_minutes": 10,
+      "max_session_minutes": 60,
+      "default_profile": 2,
+      "default_tx_power": 10,
+      "simulate": false,
+      "allowed_origins": []
+    }
+  }
+}
