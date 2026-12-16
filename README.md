@@ -65,7 +65,7 @@ and install it from the dashboard's **Plugins** page (upload), or with the API:
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
-  -F "wheel=@openhop_gdfu_plugin-0.1.3-py3-none-any.whl" \
+  -F "wheel=@openhop_gdfu_plugin-0.1.4-py3-none-any.whl" \
   http://127.0.0.1:8000/api/plugins/install
 ```
 
