@@ -192,6 +192,7 @@ class Sx1262Gfsk:
         # Time from TX_DONE seen to RX armed, ms. The target answers within about
         # 1-2 ms, so this must stay well under that.
         self.turnaround_ms = None
+        self.crc_errors = 0  # frames heard with a bad CRC, since open
 
     # -- bring-up ---------------------------------------------------------
 
@@ -478,8 +479,11 @@ class Sx1262Gfsk:
                         time.sleep(0.002)
                         continue
                     self._clear_irq()
-                    if not irq & IRQ_RX_DONE or irq & IRQ_CRC_ERR:
-                        continue  # PHY CRC failed: never a frame
+                    if irq & IRQ_CRC_ERR:
+                        self.crc_errors += 1  # heard, but garbled: overload, collision or weak
+                        continue
+                    if not irq & IRQ_RX_DONE:
+                        continue
                     st = self._read(OP_GET_RX_BUFFER_STATUS, 3)
                     length, start = st[1], st[2]
                     if length == 0:

@@ -16,6 +16,7 @@ class FakeLora:
         self.rx_frame = rx_frame
         self.irq = 0
         self.rx_pending = False
+        self.garbled = 0  # this many frames arrive with a bad CRC before the good one
         self.regs = {r.REG_TX_MODULATION: 0x10}
 
     def busyCheck(self, timeout=100):
@@ -36,7 +37,11 @@ class FakeLora:
         if op == r.OP_GET_IRQ_STATUS:
             if self.rx_pending and not self.irq & r.IRQ_TX_DONE:
                 self.irq |= r.IRQ_RX_DONE
-                self.rx_pending = False
+                if self.garbled:
+                    self.garbled -= 1
+                    self.irq |= r.IRQ_CRC_ERR  # continuous RX: the next one follows
+                else:
+                    self.rx_pending = False
             return (0, self.irq >> 8, self.irq & 0xFF)
         if op == r.OP_READ_REGISTER:
             return (0, self.regs.get((address[0] << 8) | address[1], 0))
@@ -117,6 +122,14 @@ class RadioTests(unittest.TestCase):
         self.assertEqual(got, (frame, -75.0))
         # recv() must not re-arm (that would drop a frame already arriving)
         self.assertNotIn(r.OP_SET_RX, [op for op, _ in lora.writes[n:]])
+
+    def test_garbled_frames_are_counted_and_skipped(self):
+        frame = bytes(range(20))
+        g, lora = make(rx_frame=frame)
+        lora.garbled = 2
+        g.send(frame)
+        self.assertEqual(g.recv(0.5), (frame, None))
+        self.assertEqual(g.crc_errors, 2)
 
     def test_standby_keeps_oscillator_running(self):
         g, lora = make()

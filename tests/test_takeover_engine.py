@@ -109,6 +109,11 @@ class EngineTests(Base):
         # A lost FINISH ACK is "unconfirmed": the target booted but never told us.
         self.assertIn(engine.job["state"], ("done", "unconfirmed"), engine.job.get("error"))
         self.assertEqual(target.flashed, image)
+        job = engine.job
+        self.assertEqual(job["frames"], -(-len(image) // 192))
+        self.assertLessEqual(job["lost_frames"], job["frames"])
+        self.assertIsNotNone(job["ack_rssi"])
+        self.assertLessEqual(job["ack_rssi_min"], job["ack_rssi"] + 0.01)
         engine.exit()
         self.assertTrue(wait_for(lambda: engine.mode == "off"))
 
