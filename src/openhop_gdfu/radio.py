@@ -266,17 +266,17 @@ class Sx1262Gfsk:
             if self._radio is not None:
                 return
             radio = self._build_radio()
+            self._radio = radio  # Retain partial bring-up until cleanup is confirmed.
+            self._lora = radio.lora
             # begin() with no running asyncio loop: it brings the chip up but
             # starts no RX task, and its IRQ trampoline stays inert.
             if not radio.begin():
                 raise RadioError("SX1262 did not initialise; is the repeater still holding it?")
-            self._radio = radio
-            self._lora = radio.lora
             log.info("SX1262 opened for GDFU (%s)", self.hw.get("radio_type"))
 
     def close(self) -> None:
         with self._lock:
-            radio, self._radio, self._lora = self._radio, None, None
+            radio = self._radio
             if radio is None:
                 return
             try:
@@ -284,10 +284,8 @@ class Sx1262Gfsk:
                 radio.lora.setSleep(0x00)  # cold start: nothing retained
             except Exception:
                 log.debug("sleep before close failed", exc_info=True)
-            try:
-                radio.cleanup()
-            except Exception:
-                log.warning("SX1262 cleanup failed", exc_info=True)
+            radio.cleanup()
+            self._radio = self._lora = None
             log.info("SX1262 released")
 
     @property

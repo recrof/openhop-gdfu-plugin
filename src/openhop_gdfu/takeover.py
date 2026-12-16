@@ -160,21 +160,24 @@ class Takeover:
 
     def inspect(self, bearer: str) -> dict:
         """The repeater's radio as GDFU sees it, and the method that would be used."""
+        if self.method_pref != "restart":
+            status, payload = self.client.request("GET", "/api/radio_lease", bearer=bearer)
+            if status == 200 and payload.get("success") is not False:
+                data = _data(payload)
+                if data.get("protocol_version") != 2:
+                    raise TakeoverError("Update the repeater for radio lease protocol 2")
+                if data.get("supported") is not True:
+                    raise TakeoverError(data.get("reason") or "This radio cannot be leased")
+                hw = data.get("hardware")
+                if not isinstance(hw, dict):
+                    raise TakeoverError("The repeater did not return hardware capabilities")
+                return {"hardware": hw, "summary": hardware_summary(hw), "method": "lease"}
+            if status != 404 or self.method_pref == "lease":
+                raise TakeoverError("The radio lease API is unavailable; no restart handover attempted")
         payload = self.client.ok("GET", "/api/config_export", bearer=bearer)
         cfg = _data(payload).get("config") or {}
         hw = hardware_from_config(cfg)
-        return {"hardware": hw, "summary": hardware_summary(hw), "method": self._pick_method(bearer)}
-
-    def _pick_method(self, bearer: str) -> str:
-        if self.method_pref in ("restart", "lease"):
-            return self.method_pref
-        try:
-            status, payload = self.client.request("GET", "/api/radio_lease", bearer=bearer, timeout=5)
-            if status == 200 and _data(payload).get("supported"):
-                return "lease"
-        except OSError:
-            pass
-        return "restart"
+        return {"hardware": hw, "summary": hardware_summary(hw), "method": "restart"}
 
     # -- entry ------------------------------------------------------------
 
@@ -213,7 +216,7 @@ class Takeover:
             state["phase"] = "active"
             state["active_at"] = time.time()
             self._save(state)
-            return hw
+            return state["hardware"]
 
     def _restart_acquire(self, state: dict) -> None:
         key = state["token"]
@@ -229,7 +232,16 @@ class Takeover:
             if state.get("method") == "restart":
                 self._wait_radio_status(state["token"], {"disabled"}, "the repeater to come back without its radio")
             else:
-                self._lease_acquire(state)
+                lease = _data(self.client.ok("GET", "/api/radio_lease", api_key=state["token"]))
+                if (lease.get("protocol_version") != 2 or lease.get("state") != "leased"
+                        or lease.get("holder") != "gdfu.updater" or not lease.get("lease_id")):
+                    raise TakeoverError("The original radio lease is no longer available")
+                # Renew before opening hardware: status alone may describe an expired TTL.
+                self.client.ok("POST", "/api/radio_lease/renew",
+                               body={"lease_id": lease["lease_id"], "ttl_s": 120},
+                               api_key=state["token"])
+                state["lease_id"] = lease["lease_id"]
+                state["hardware"] = lease["hardware"]
             state["phase"] = "active"
             state["active_at"] = time.time()
             self._save(state)
@@ -258,10 +270,12 @@ class Takeover:
         payload = self.client.ok(
             "POST",
             "/api/radio_lease/acquire",
-            body={"holder": "gdfu.updater", "ttl_s": 120, "confirm_mesh_suspend": True},
+            body={"holder": "gdfu.updater", "ttl_s": 120, "confirm_mesh_suspend": True, "protocol_version": 2},
             api_key=state["token"],
         )
         lease = _data(payload)
+        if not isinstance(lease.get("lease_id"), str) or not lease["lease_id"]:
+            raise TakeoverError("The repeater did not confirm a radio lease")
         state["lease_id"] = lease.get("lease_id")
         if isinstance(lease.get("hardware"), dict):
             state["hardware"] = lease["hardware"]
@@ -296,10 +310,23 @@ class Takeover:
                 return False
             try:
                 if state.get("method") == "lease":
+                    confirmed = False
+                    if not state.get("lease_id"):
+                        status = _data(self.client.ok("GET", "/api/radio_lease", api_key=key))
+                        if status.get("holder") == "gdfu.updater" and status.get("lease_id"):
+                            state["lease_id"] = status["lease_id"]
+                            self._save(state)
                     if state.get("lease_id"):
-                        self.client.ok(
-                            "POST", "/api/radio_lease/release", body={"lease_id": state["lease_id"]}, api_key=key
-                        )
+                        result = _data(self.client.ok(
+                            "POST", "/api/radio_lease/release",
+                            body={"lease_id": state["lease_id"], "radio_closed": True}, api_key=key
+                        ))
+                        confirmed = result.get("state") == "idle" and result.get("radio_status") == "ok"
+                    elif status.get("state") == "idle":
+                        stats = _data(self.client.ok("GET", "/api/stats", api_key=key))
+                        confirmed = stats.get("radio_status") == "ok"
+                    if not confirmed:
+                        return False
                     wanted = {"ok"}
                 else:
                     original = state.get("original_radio_type") or "sx1262"
@@ -312,9 +339,10 @@ class Takeover:
                         state["restart_sent"] = True
                         self._save(state)
                     wanted = {"ok", "degraded"}
-                if not wait:
+                if not wait and not (state.get("method") == "lease" and confirmed):
                     return False
-                self._wait_radio_status(key, wanted, "the repeater to take its radio back")
+                if state.get("method") != "lease" or not confirmed:
+                    self._wait_radio_status(key, wanted, "the repeater to take its radio back")
             except (TakeoverError, OSError) as exc:
                 self._note(f"Returning the radio is not finished yet: {exc}")
                 return False
