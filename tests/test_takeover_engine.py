@@ -2,6 +2,8 @@ import tempfile
 import time
 import unittest
 
+import pytest
+
 from fake_repeater import JWT, FakeRepeater
 from helpers import make_package
 from openhop_gdfu import protocol as p
@@ -10,6 +12,7 @@ from openhop_gdfu import engine as eng
 from openhop_gdfu.engine import GdfuEngine
 from openhop_gdfu.firmware import parse_package
 from openhop_gdfu.sim import SimRadio, SimulatedTarget
+from openhop_gdfu.takeover import RepeaterClient, Takeover
 
 tk.RESTART_SETTLE_S = 0.1
 tk.POLL_S = 0.05
@@ -214,6 +217,94 @@ class EngineTests(Base):
         self.assertIn("SPI busy", engine.error)
         self.assertEqual(self.fake.running_radio_type, "sx1262")
         self.assertEqual(self.takeover.phase, "off")
+
+
+# Lease ownership and recovery regressions.
+
+
+def test_lease_discovery_and_release_need_neither_config_export_nor_restart():
+    with tempfile.TemporaryDirectory() as root:
+        server = FakeRepeater(lease=True)
+        try:
+            takeover = Takeover(root, RepeaterClient(server.url), "auto")
+            assert takeover.acquire(JWT)["radio_type"] == "sx1262"
+            assert ("GET", "/api/config_export") not in server.calls
+            assert takeover.release("test")
+            assert server.lease is None and not server.tokens
+            assert server.lease_requests[-1][1]["radio_closed"] is True
+            assert not any(path in ('/api/config_import', '/api/restart_service') for _, path in server.calls)
+        finally:
+            server.close()
+
+
+def test_unconfirmed_restore_keeps_recovery_state_and_does_not_report_off():
+    with tempfile.TemporaryDirectory() as root:
+        server = FakeRepeater(lease=True)
+        try:
+            takeover = Takeover(root, RepeaterClient(server.url), "auto")
+            takeover.acquire(JWT)
+            radio = SimRadio([])
+            engine = GdfuEngine({}, takeover, lambda hardware: radio)
+            radio.open()
+            engine.radio = radio
+            engine.mode = 'ready'
+            server.fail_restore = True
+            engine._leave('test')
+            assert engine.mode == 'leaving'
+            assert takeover.load() and server.tokens
+            server.fail_restore = False
+            engine._leave('retry')
+            assert engine.mode == 'off' and takeover.load() is None
+        finally:
+            server.close()
+
+
+def test_renewal_failure_closes_the_radio_before_returning_the_lease():
+    with tempfile.TemporaryDirectory() as root:
+        server = FakeRepeater(lease=True)
+        try:
+            takeover = Takeover(root, RepeaterClient(server.url), 'auto')
+            radio = SimRadio([])
+            engine = GdfuEngine({}, takeover, lambda hardware: radio)
+            engine.enter(JWT)
+            assert wait_for(lambda: engine.mode == 'ready')
+            server.fail_renew = True
+            engine._renew_lease()
+            assert engine.radio is None and engine._cancel_job.is_set()
+            assert engine.mode == 'off'
+            assert server.lease_requests[-1][1]['radio_closed'] is True
+        finally:
+            server.close()
+
+
+def test_resumed_entry_recovers_owned_lease_without_acquiring_again():
+    with tempfile.TemporaryDirectory() as root:
+        server = FakeRepeater(lease=True)
+        try:
+            takeover = Takeover(root, RepeaterClient(server.url), 'auto')
+            takeover.acquire(JWT)
+            state = takeover.load()
+            state.pop('lease_id')  # HTTP response was lost before it could be saved.
+            takeover._save(state)
+            takeover.resume_entry(state)
+            assert takeover.load()['lease_id'] == 'lease-1'
+            assert sum(path.endswith('/acquire') for path, _ in server.lease_requests) == 1
+        finally:
+            server.close()
+
+
+def test_resumed_entry_never_opens_an_expired_lease():
+    from openhop_gdfu.takeover import TakeoverError
+    with tempfile.TemporaryDirectory() as root:
+        server = FakeRepeater(lease=True)
+        try:
+            takeover = Takeover(root, RepeaterClient(server.url), 'auto')
+            takeover.acquire(JWT)
+            server.fail_renew = True
+            with pytest.raises(TakeoverError):
+                takeover.resume_entry(takeover.load())
+        finally:
+            server.close()
 
 
 if __name__ == "__main__":
