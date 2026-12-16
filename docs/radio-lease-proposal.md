@@ -1,6 +1,6 @@
 # Proposal: a radio lease for openHop plugins
 
-Status: draft for an upstream openHop Repeater pull request. Nothing here exists upstream yet.
+Status: protocol 2 contract for the matching, unreleased Repeater radio-lease changes.
 The GDFU Updater plugin already speaks this API and uses it on its own when a repeater offers it
 (`takeover: "auto"`); until then it falls back to the restart hand-off.
 
@@ -29,16 +29,18 @@ All endpoints need the usual auth (JWT or `X-API-Key`). Bodies and replies use t
 ### `GET /api/radio_lease`
 
 ```json
-{ "supported": true, "state": "idle", "holder": null, "expires_at": null, "radio_type": "sx1262" }
+{ "protocol_version": 2, "supported": true, "state": "idle", "holder": null, "expires_at": null, "radio_type": "sx1262" }
 ```
 
-`state` is `idle`, `leased` or `restoring`. A repeater without this endpoint answers 404, which is how
+`state` is `idle`, `acquiring`, `leased`, `restoring` or `restore_failed`.
+The same authenticated principal can recover its `lease_id` from status after a lost response.
+Status also includes allowlisted `hardware` fields; full config export is unnecessary. A repeater without this endpoint answers 404, which is how
 a plugin knows to fall back.
 
 ### `POST /api/radio_lease/acquire`
 
 ```json
-{ "holder": "gdfu.updater", "ttl_s": 120, "confirm_mesh_suspend": true }
+{ "holder": "gdfu.updater", "ttl_s": 120, "confirm_mesh_suspend": true, "protocol_version": 2 }
 ```
 
 1. Refuse with 409 if a lease is held, a CAD calibration or spectrum sweep is running, or the radio is
@@ -60,21 +62,23 @@ a plugin knows to fall back.
 
 ### `POST /api/radio_lease/renew`
 
-`{ "lease_id": "…", "ttl_s": 120 }` → new `expires_at`. 404 if the lease is gone.
+`{ "lease_id": "…", "ttl_s": 120 }` → new `expires_at`. 404 if gone, 409 if the monotonic TTL has already elapsed. Acquire, renew and release are bound to the same authenticated principal.
 
 ### `POST /api/radio_lease/release`
 
-`{ "lease_id": "…" }`. Re-runs the normal radio set-up (`get_radio_for_board` + `begin()`), restarts RX
-and the TX queue, sets `radio_status` back to `ok` (or `degraded` if set-up fails, which already
-exists) and clears the lease. Idempotent: releasing an unknown or expired lease returns success.
+`{ "lease_id": "…", "radio_closed": true }`. The caller first cancels work and closes all
+radio handles, then acknowledges closure. Repeater rebuilds its radio and restarts RX.
+Only `state: idle` and `radio_status: ok` confirm return. A failed restore answers 503,
+retains the lease and retries; an HTTP timeout answers 504 while the operation remains tracked.
+Release with the same id can retry restoration. Missing closure acknowledgement is refused.
 
 ## Safety rules on the repeater side
 
-- **Expiry**: a watchdog task releases an expired lease on its own. A plugin that dies or hangs
-  therefore costs the mesh at most one TTL.
-- **Start-up**: the lease is in memory only, so a repeater restart always comes back with its radio.
-- **Plugin stop**: when the plugin manager stops or restarts the plugin that holds a lease, release it
-  (the holder name is the plugin id).
+- **Expiry**: confirm the managed borrower and its process group have stopped before reopening hardware.
+  Failed stop or restore leaves `restore_failed` visible and retries safely.
+- **Start-up**: a private checkpoint fences the previous borrower before radio initialization.
+- **Plugin stop**: stop/disable/uninstall notifications trigger fenced restoration. A restart or
+  update is not proof that a replacement process has closed its radio.
 - **One at a time**: CAD calibration, spectrum sweep and a lease exclude each other.
 - **Visibility**: `/api/stats` shows `radio_status: "leased"` and the holder, so the dashboard can show a
   banner ("Radio lent to gdfu.updater, mesh paused, back in 1:40").

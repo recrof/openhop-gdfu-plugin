@@ -62,6 +62,7 @@ class GdfuEngine:
         self.logs = collections.deque(maxlen=300)
         self._lock = threading.RLock()
         self._radio_lock = threading.Lock()
+        self._leave_lock = threading.Lock()
         self._stop_listen = threading.Event()
         self._cancel_job = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -156,9 +157,9 @@ class GdfuEngine:
             else:
                 hw = self.takeover.acquire(bearer)
             radio = self.radio_factory(hw)
+            self.radio = radio  # Entry failures must close partially opened hardware too.
             radio.open()
             radio.configure(p.PROFILES[self.profile]["freq_hz"], self.tx_power)
-            self.radio = radio
             self.entered_at = time.time()
             self.touch()
             self._log(
@@ -171,11 +172,13 @@ class GdfuEngine:
         except Exception as exc:  # noqa: BLE001 - every failure must end in "off"
             self.error = str(exc)
             self._log(f"Could not start GDFU mode: {exc}", "error")
-            self._close_radio()
+            closed = self._close_radio()
             if not self.settings.get("simulate"):
-                self.takeover.release(reason="entry failed")
+                returned = closed and self.takeover.release(reason="entry failed")
+            else:
+                returned = closed
             self.entered_at = None
-            self._set_mode("off")
+            self._set_mode("off" if returned else "leaving")
 
     def exit(self, reason: str = "requested", force: bool = False) -> None:
         # A transfer that has just ended is still tidying up (re-tuning to listen) for a
@@ -198,6 +201,14 @@ class GdfuEngine:
         self._spawn(lambda: self._leave(reason), "gdfu-leave")
 
     def _leave(self, reason: str, wait: bool = True) -> None:
+        if not self._leave_lock.acquire(blocking=False):
+            return
+        try:
+            self._leave_locked(reason, wait)
+        finally:
+            self._leave_lock.release()
+
+    def _leave_locked(self, reason: str, wait: bool) -> None:
         self._cancel_job.set()
         self._stop_listen.set()
         if self.radio is not None:
@@ -209,23 +220,28 @@ class GdfuEngine:
             if t is not threading.current_thread() and t.name in ("gdfu-listen", "gdfu-flash"):
                 t.join(timeout=15 if wait else 1.5)
         self._threads = [t for t in self._threads if t.is_alive()]
-        self._close_radio()
+        closed = self._close_radio()
         self._log(f"GDFU mode ending ({reason})")
         if not self.settings.get("simulate"):
-            self.takeover.release(reason=reason, wait=wait)
+            returned = closed and self.takeover.release(reason=reason, wait=wait)
+        else:
+            returned = closed
         self.entered_at = None
         with self._lock:
             self.targets.clear()
-        self._set_mode("off")
+        self._set_mode("off" if returned else "leaving")
 
-    def _close_radio(self) -> None:
-        radio, self.radio = self.radio, None
+    def _close_radio(self) -> bool:
+        radio = self.radio
         if radio is not None:
             with self._radio_lock:
                 try:
                     radio.close()
                 except Exception:  # noqa: BLE001
                     log.warning("radio close failed", exc_info=True)
+                    return False
+            self.radio = None
+        return True
 
     def shutdown(self) -> None:
         """SIGTERM: give the radio back without waiting for the repeater to restart."""
@@ -250,11 +266,13 @@ class GdfuEngine:
         self._set_mode("leaving")
 
         def restore():
+            returned = False
             for attempt in range(20):
                 if self.takeover.release(reason="recovered after plugin restart"):
+                    returned = True
                     break
                 time.sleep(min(60, 5 * (attempt + 1)))
-            self._set_mode("off")
+            self._set_mode("off" if returned else "leaving")
 
         self._spawn(restore, "gdfu-recover")
 
@@ -419,8 +437,18 @@ class GdfuEngine:
 
     # -- watchdog ---------------------------------------------------------
 
+    def _renew_lease(self) -> None:
+        try:
+            self.takeover.renew()
+        except (TakeoverError, OSError) as exc:
+            self.error = "Radio lease renewal failed; returning the radio"
+            self._log(f"{self.error}: {exc}", "error")
+            self._set_mode("leaving")
+            self._leave("lease lost", wait=False)
+
     def _watchdog_loop(self) -> None:
         renew_at = 0.0
+        retry_at = 0.0
         while True:
             time.sleep(1.0)
             try:
@@ -435,7 +463,10 @@ class GdfuEngine:
                 if self.mode in ("ready", "flashing") and time.monotonic() > renew_at:
                     renew_at = time.monotonic() + 30
                     if not self.settings.get("simulate"):
-                        self.takeover.renew()
+                        self._renew_lease()
+                if self.mode == "leaving" and time.monotonic() >= retry_at:
+                    retry_at = time.monotonic() + 5
+                    self._leave("retry radio return", wait=False)
             except Exception:  # noqa: BLE001
                 log.debug("watchdog", exc_info=True)
 

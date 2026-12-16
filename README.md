@@ -34,9 +34,15 @@ run time) and theme, so cards, buttons, inputs and dialogs look like the rest of
 
 | Value     | What happens                                                                                                                                                    |
 |-----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `auto`    | Use the lease if the repeater offers it, otherwise restart.                                                                                                     |
+| `auto`    | Use lease protocol 2 when available; restart fallback only when the lease endpoint returns 404.                                                                                                     |
 | `restart` | Works on stock openHop. Saves the repeater's `radio_type`, sets it to `none`, restarts the repeater, waits for `radio_status: disabled`, then opens the chip. On exit: closes the chip, puts the old `radio_type` back, restarts, and waits for `ok`. |
-| `lease`   | Needs the proposed `/api/radio_lease` endpoints (see [docs/radio-lease-proposal.md](docs/radio-lease-proposal.md)). No restarts; the repeater gets the radio back on its own if the plugin stops renewing. |
+| `lease`   | Needs version 2 of the proposed `/api/radio_lease` endpoints (see [docs/radio-lease-proposal.md](docs/radio-lease-proposal.md)). No restarts; the repeater gets the radio back on its own if the plugin stops renewing. |
+
+For lease mode, discovery returns only the required hardware fields, without exporting the
+repeater configuration. A lost renewal cancels work and closes the chip. Return is complete only
+when Repeater confirms `idle` and `radio_status: ok`; otherwise the saved recovery state remains.
+An expired lease fences the managed plugin before reopening the radio. Older lease implementations
+must be upgraded together with this plugin; they do not trigger a restart fallback.
 
 Safety nets for the restart hand-off:
 

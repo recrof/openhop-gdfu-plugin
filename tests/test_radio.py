@@ -1,4 +1,8 @@
+import threading
 import unittest
+from types import SimpleNamespace
+
+import pytest
 
 from helpers import make_package  # noqa: F401
 from openhop_gdfu import radio as r
@@ -160,6 +164,93 @@ class ConfigNumberTests(unittest.TestCase):
         s = r.hardware_summary(hw)
         self.assertEqual(s["mesh_frequency_hz"], 869_618_000)
         self.assertTrue(s["supported"], s)
+
+
+# Native radio initialization and cleanup regressions.
+
+
+def test_native_close_does_not_acknowledge_failed_hardware_cleanup():
+    from openhop_gdfu.radio import Sx1262Gfsk
+    def fail():
+        raise OSError('synthetic close failure')
+    radio = Sx1262Gfsk.__new__(Sx1262Gfsk)
+    radio._lock = threading.RLock()
+    radio._radio = SimpleNamespace(cleanup=fail, lora=SimpleNamespace(setSleep=lambda _: None))
+    radio._lora = radio._radio.lora
+    radio._front_end = lambda *args, **kwargs: None
+    with pytest.raises(OSError):
+        radio.close()
+    assert radio.is_open
+
+
+@pytest.mark.parametrize('raises', [False, True])
+@pytest.mark.parametrize('cleanup_fails', [False, True])
+def test_failed_native_begin_retains_handle_until_cleanup(monkeypatch, raises, cleanup_fails):
+    from openhop_gdfu.radio import Sx1262Gfsk, RadioError
+    closed = []
+    def begin():
+        if raises:
+            raise OSError('synthetic begin error')
+        return False
+    def cleanup():
+        if cleanup_fails:
+            raise OSError('synthetic cleanup error')
+        closed.append(True)
+    partial = SimpleNamespace(begin=begin, cleanup=cleanup, lora=SimpleNamespace(setSleep=lambda _: None))
+    radio = Sx1262Gfsk({'radio_type': 'sx1262'})
+    monkeypatch.setattr(radio, '_build_radio', lambda: partial)
+    with pytest.raises((RadioError, OSError)):
+        radio.open()
+    assert radio.is_open
+    if cleanup_fails:
+        with pytest.raises(OSError):
+            radio.close()
+        assert radio.is_open
+    else:
+        radio.close()
+        assert closed and not radio.is_open
+
+
+def test_native_close_waits_for_gpio_worker_before_acknowledging(monkeypatch):
+    from openhop_gdfu.radio import Sx1262Gfsk
+    order = []
+    stop = threading.Event()
+    class Worker:
+        def join(self, timeout):
+            assert stop.is_set()
+            order.append('worker stopped')
+        def is_alive(self):return False
+    partial = SimpleNamespace(_gpio_manager=SimpleNamespace(_edge_stop_events={22:stop},_edge_threads={22:Worker()}),
+                              cleanup=lambda:order.append('pins closed'))
+    radio = Sx1262Gfsk({'radio_type':'sx1262'})
+    radio._radio = partial
+    monkeypatch.setattr(radio, '_front_end', lambda *args, **kwargs:None)
+    radio.close()
+    assert order == ['worker stopped','pins closed'] and not radio.is_open
+
+
+def test_native_begin_system_exit_becomes_a_recoverable_error(monkeypatch):
+    from openhop_gdfu.radio import Sx1262Gfsk, RadioError
+    def fail():raise SystemExit(1)
+    partial = SimpleNamespace(begin=fail,lora=object())
+    radio = Sx1262Gfsk({'radio_type':'sx1262'})
+    monkeypatch.setattr(radio, '_build_radio',lambda:partial)
+    with pytest.raises(RadioError):radio.open()
+    assert radio.is_open
+
+
+def test_native_open_uses_the_chip_handle_created_by_begin(monkeypatch):
+    from openhop_gdfu.radio import Sx1262Gfsk
+    partial = SimpleNamespace(lora=None)
+    def begin():
+        partial.lora = SimpleNamespace(busyCheck=lambda timeout:False)
+        return True
+    partial.begin=begin
+    radio=Sx1262Gfsk({'radio_type':'sx1262'})
+    monkeypatch.setattr(radio,'_build_radio',lambda:partial)
+    radio.open()
+    radio._busy_wait()
+    assert radio._lora is partial.lora
 
 
 if __name__ == "__main__":

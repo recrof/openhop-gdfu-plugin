@@ -266,29 +266,45 @@ class Sx1262Gfsk:
         with self._lock:
             if self._radio is not None:
                 return
-            radio = self._build_radio()
-            # begin() with no running asyncio loop: it brings the chip up but
-            # starts no RX task, and its IRQ trampoline stays inert.
-            if not radio.begin():
-                raise RadioError("SX1262 did not initialise; is the repeater still holding it?")
-            self._radio = radio
-            self._lora = radio.lora
+            try:
+                radio = self._build_radio()
+                self._radio = radio  # Retain partial bring-up until cleanup is confirmed.
+                self._lora = radio.lora
+                # No running asyncio loop: begin starts no RX task.
+                if not radio.begin():
+                    raise RadioError("SX1262 did not initialise; is the repeater still holding it?")
+            except SystemExit as exc:
+                raise RadioError("Native GPIO initialization failed") from exc
+            self._lora = radio.lora  # begin() creates/replaces the low-level chip object.
             log.info("SX1262 opened for GDFU (%s)", self.hw.get("radio_type"))
 
     def close(self) -> None:
         with self._lock:
-            radio, self._radio, self._lora = self._radio, None, None
+            radio = self._radio
             if radio is None:
                 return
             try:
                 self._front_end(False, radio=radio)
-                radio.lora.setSleep(0x00)  # cold start: nothing retained
             except Exception:
                 log.debug("sleep before close failed", exc_info=True)
-            try:
-                radio.cleanup()
-            except Exception:
-                log.warning("SX1262 cleanup failed", exc_info=True)
+            # Older Core GPIO workers can remain in a 30 s IRQ poll after a
+            # 2 s cleanup join. Wait for them before acknowledging closed pins.
+            manager = getattr(radio, "_gpio_manager", None)
+            workers = []
+            for kind in ("edge", "led"):
+                events = getattr(manager, f"_{kind}_stop_events", {})
+                threads = getattr(manager, f"_{kind}_threads", {})
+                if isinstance(events, dict) and isinstance(threads, dict):
+                    for event in list(events.values()):
+                        event.set()
+                    workers.extend(threads.values())
+            deadline = time.monotonic() + 32
+            for worker in workers:
+                worker.join(timeout=max(0, deadline - time.monotonic()))
+                if worker.is_alive():
+                    raise RadioError("GPIO worker has not released its pin")
+            radio.cleanup()  # Includes sleep; a second sleep waits on BUSY unnecessarily.
+            self._radio = self._lora = None
             log.info("SX1262 released")
 
     @property

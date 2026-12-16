@@ -9,7 +9,12 @@ JWT = "jwt-ok"
 
 
 class FakeRepeater:
-    def __init__(self, radio_type="sx1262", restart_delay=0.3):
+    def __init__(self, radio_type="sx1262", restart_delay=0.3, lease=False):
+        self.support_lease = lease
+        self.lease = None
+        self.fail_restore = False
+        self.fail_renew = False
+        self.lease_requests = []
         self.config = {
             "radio_type": radio_type,
             "sx1262": {"bus_id": 0, "cs_id": 0, "reset_pin": 18, "busy_pin": 20, "irq_pin": 16},
@@ -50,6 +55,28 @@ class FakeRepeater:
                     return self._send(503, {"success": False, "error": "restarting"})
                 if not self._auth():
                     return self._send(401, {"success": False, "error": "unauthorized"})
+                if fake.support_lease and self.path.startswith("/api/radio_lease"):
+                    if method == "GET":
+                        return self._send(200, {"success": True, "data": {
+                            "supported": True, "protocol_version": 2, "state": "leased" if fake.lease else "idle",
+                            "hardware": fake.config, "holder": "gdfu.updater" if fake.lease else None, "lease_id": (fake.lease or {}).get("lease_id"),
+                        }})
+                    body = self._body()
+                    fake.lease_requests.append((self.path, body))
+                    if self.path.endswith('/acquire'):
+                        if body.get('protocol_version') != 2:
+                            return self._send(409, {"success": False, "error": "upgrade plugin"})
+                        fake.lease = {"lease_id": "lease-1", "hardware": fake.config, "ttl_s":120}
+                        return self._send(200, {"success": True, "data": fake.lease})
+                    if self.path.endswith('/renew'):
+                        if fake.fail_renew:
+                            return self._send(404, {"success": False, "error": "lease lost"})
+                        return self._send(200, {"success": True, "data": fake.lease})
+                    if self.path.endswith('/release'):
+                        if body.get('radio_closed') is not True or fake.fail_restore:
+                            return self._send(503, {"success": False, "error": "restore unconfirmed"})
+                        fake.lease = None
+                        return self._send(200, {"success": True, "data": {"released": True, "state":"idle", "radio_status":"ok"}})
                 if method == "GET" and self.path == "/api/config_export":
                     return self._send(200, {"success": True, "data": {"config": fake.config}})
                 if self.path == "/api/auth/tokens":
@@ -74,7 +101,7 @@ class FakeRepeater:
                     return self._send(200, {"success": True})
                 if method == "GET" and self.path == "/api/stats":
                     rt = str(fake.running_radio_type).lower()
-                    return self._send(200, {"radio_status": "disabled" if rt in ("none", "null") else "ok"})
+                    return self._send(200, {"radio_status": "leased" if fake.lease else "disabled" if rt in ("none", "null") else "ok"})
                 if method == "GET" and self.path == "/api/radio_lease":
                     return self._send(404, {"success": False})
                 return self._send(404, {"success": False, "error": "nope"})
