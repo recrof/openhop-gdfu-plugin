@@ -274,6 +274,7 @@ class Sx1262Gfsk:
                     raise RadioError("SX1262 did not initialise; is the repeater still holding it?")
             except SystemExit as exc:
                 raise RadioError("Native GPIO initialization failed") from exc
+            self._lora = radio.lora  # begin() creates/replaces the low-level chip object.
             log.info("SX1262 opened for GDFU (%s)", self.hw.get("radio_type"))
 
     def close(self) -> None:

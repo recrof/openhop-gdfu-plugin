@@ -164,3 +164,17 @@ def test_native_begin_system_exit_becomes_a_recoverable_error(monkeypatch):
     monkeypatch.setattr(radio, '_build_radio',lambda:partial)
     with pytest.raises(RadioError):radio.open()
     assert radio.is_open
+
+
+def test_native_open_uses_the_chip_handle_created_by_begin(monkeypatch):
+    from openhop_gdfu.radio import Sx1262Gfsk
+    partial = SimpleNamespace(lora=None)
+    def begin():
+        partial.lora = SimpleNamespace(busyCheck=lambda timeout:False)
+        return True
+    partial.begin=begin
+    radio=Sx1262Gfsk({'radio_type':'sx1262'})
+    monkeypatch.setattr(radio,'_build_radio',lambda:partial)
+    radio.open()
+    radio._busy_wait()
+    assert radio._lora is partial.lora
