@@ -7,7 +7,7 @@ SET_TX_POWER → init packet → 192-byte DATA frames → FINISH), driven from t
 > **GDFU mode takes the repeater off the mesh.** The SX1262 cannot do LoRa and GFSK at the same time.
 > While GDFU mode is on, the repeater does not receive or repeat anything. The plugin only takes the
 > radio when you press **Enter GDFU mode**, and gives it back when you press **Exit**, after an idle
-> timeout, after a hard session limit, or when the plugin stops.
+> timeout, after the session limit, or when the plugin stops.
 
 ## What it does
 
@@ -30,49 +30,54 @@ run time) and theme, so cards, buttons, inputs and dialogs look like the rest of
 
 ## How the radio is handed over
 
-`takeover` in the config chooses how:
+**GDFU requires radio lease protocol 2** ([Repeater PR #660](https://github.com/openhop-dev/openhop_repeater/pull/660)).
+If the API is missing, the protocol is older, or the host cannot lend the radio, GDFU mode is
+unavailable. The plugin does not export or change the repeater configuration or restart services.
 
-| Value     | What happens                                                                                                                                                    |
-|-----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `auto`    | Use lease protocol 2 when available; restart fallback only when the lease endpoint returns 404.                                                                                                     |
-| `restart` | Works on stock openHop. Saves the repeater's `radio_type`, sets it to `none`, restarts the repeater, waits for `radio_status: disabled`, then opens the chip. On exit: closes the chip, puts the old `radio_type` back, restarts, and waits for `ok`. |
-| `lease`   | Needs version 2 of the proposed `/api/radio_lease` endpoints (see [docs/radio-lease-proposal.md](docs/radio-lease-proposal.md)). No restarts; the repeater gets the radio back on its own if the plugin stops renewing. |
+- Repeater suspends mesh operation and lends the chip to this managed plugin. The plugin renews
+  the 120-second lease every 30 seconds. A lost renewal cancels work and closes the chip.
+- Exit returns the radio. The idle timeout (10 minutes by default) and session limit (60 minutes)
+  apply after any running transfer finishes. **Cancel transfer** leaves GDFU mode active so you
+  can try again. Use **Exit GDFU mode** to resume repeating.
+- On shutdown, the plugin closes the radio before acknowledging release. If entry is still
+  blocked or the lease expires, Repeater must confirm the process has stopped before reopening
+  the chip. Recovery can take until lease expiry. The next discovery checks for `idle` and a
+  healthy radio before another session can start.
 
-For lease mode, discovery returns only the required hardware fields, without exporting the
-repeater configuration. A lost renewal cancels work and closes the chip. Return is complete only
-when Repeater confirms `idle` and `radio_status: ok`; otherwise the saved recovery state remains.
-An expired lease fences the managed plugin before reopening the radio. Older lease implementations
-must be upgraded together with this plugin; they do not trigger a restart fallback.
+### Credentials and recovery
 
-Safety nets for the restart hand-off:
+The plugin creates a temporary Repeater API token for the lease so returning the radio does not
+require an open dashboard. `$OPENHOP_PLUGIN_DATA/takeover.json` (mode `0600`) can contain this
+credential. Do not share it. A failed token deletion keeps a cleanup record for retry, including
+after the plugin starts again. Cleanup does not repeat a confirmed radio handback. If the delete
+reply was lost, open the dashboard so the plugin can check the token list with a fresh login.
+If the plugin cannot reach Repeater during shutdown and will stay disabled, check Repeater's
+API tokens and revoke any leftover **GDFU Updater** token for the ended session manually.
 
-- The hand-off state is written to `$OPENHOP_PLUGIN_DATA/takeover.json` (mode 0600) **before** each
-  step. If the plugin or the whole box restarts half-way, the plugin finds it at start-up and puts the
-  repeater's radio back (or finishes an entry younger than 5 minutes).
-- It uses a short-lived API token it creates for itself and revokes afterwards, so the hand-back does
-  not depend on your browser session.
-- Idle timeout (no open GDFU page; default 10 min) and maximum session length (default 60 min) return
-  the radio even if you forget. A running transfer is never cut by either limit; they apply once it ends.
-- On SIGTERM (plugin stop, update, uninstall) the radio goes back before the process exits.
+**Upgrading from a restart-based version:** exit GDFU mode and verify the repeater is back on
+the mesh first. The old `takeover` setting is ignored, including `restart`. An unfinished legacy
+handover blocks entry. Use the previous version to finish recovery, or verify the original radio
+configuration and revoke the old token before moving the stale journal aside with the plugin stopped.
 
-Expect the dashboard to be unreachable for a few seconds twice per session (once on entry, once on exit)
-with the restart hand-off.
+See the [radio lease contract](docs/radio-lease-proposal.md) for details.
 
 ## Install
 
-Download the wheel from the [latest release](https://github.com/recrof/openhop-gdfu-plugin/releases/latest)
-and install it from the dashboard's **Plugins** page (upload), or with the API:
+Use a wheel built from this branch or a [release](https://github.com/recrof/openhop-gdfu-plugin/releases)
+that requires protocol 2. Upload it from the dashboard's **Plugins** page or use the API
+(substitute your wheel filename):
 
 ```bash
+WHEEL=dist/your-plugin.whl
 curl -X POST -H "Authorization: Bearer $TOKEN" \
-  -F "wheel=@openhop_gdfu_plugin-0.1.4-py3-none-any.whl" \
+  -F "wheel=@${WHEEL}" \
   http://127.0.0.1:8000/api/plugins/install
 ```
 
 To build the wheel yourself:
 
 ```bash
-pip wheel --no-deps -w dist .
+python3 -m pip wheel --no-deps -w dist .
 ```
 
 Enable it (`POST /api/plugins/enable` with `{"id":"gdfu.updater"}`) and open
@@ -90,7 +95,6 @@ The plugin's venv pulls `openhop_core[hardware]>=1.1.4` (Linux only) for the SX1
 | `api_bind`             | `0.0.0.0`               | Bind address. Use `127.0.0.1` behind a reverse proxy.                                         |
 | `public_api_url`       | `""`                    | Full URL of the API as browsers should reach it, e.g. when the dashboard is behind HTTPS.     |
 | `repeater_url`         | `http://127.0.0.1:8000` | Where the repeater API is.                                                                    |
-| `takeover`             | `auto`                  | `auto`, `restart` or `lease`.                                                                 |
 | `idle_timeout_minutes` | `10`                    | Return the radio after this long with no GDFU page open (minimum 1).                          |
 | `max_session_minutes`  | `60`                    | Return the radio after this long; a running transfer finishes first (minimum 5).             |
 | `default_profile`      | `2`                     | GDFU profile used when GDFU mode starts.                                                      |
@@ -131,10 +135,9 @@ OPENHOP_PLUGIN_DATA=/tmp/gdfu-dev OPENHOP_GDFU_DEV_NO_AUTH=1 PYTHONPATH=src pyth
 
 ## Status
 
-Tested on a real repeater (SX1262 on the Pi header) flashing a RAK4631 over GFSK with the restart hand-off, plus
-unit tests against a simulated radio and a fake repeater API. Not yet tested: the CH341 adapter, Docker installs,
-and the lease hand-off, whose repeater side is proposed in
-[openhop-dev/openhop_repeater#658](https://github.com/openhop-dev/openhop_repeater/pull/658).
+The earlier restart-based implementation was tested on a Pi-header SX1262 with a RAK4631.
+The lease path has automated coverage with simulated hardware. This does not verify a physical
+GFSK transfer or CH341 support on your installation.
 Try it first on a node you can reach with a cable.
 
 ## License

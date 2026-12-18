@@ -1,16 +1,16 @@
 # Proposal: a radio lease for openHop plugins
 
-Status: protocol 2 contract for the matching, unreleased Repeater radio-lease changes.
-The GDFU Updater plugin already speaks this API and uses it on its own when a repeater offers it
-(`takeover: "auto"`); until then it falls back to the restart hand-off.
+Status: the GDFU Updater requires protocol 2 from
+[openHop Repeater #660](https://github.com/openhop-dev/openhop_repeater/pull/660).
+Discovery fails closed on hosts without that API.
 
 ## Why
 
 Some plugins need the repeater's own LoRa chip for a short time in a mode the mesh cannot share:
 GFSK firmware updates (this plugin), spectrum sweeps, CW/test transmissions, link tests at
-other settings. Plugins run out of process, so the only way they can get the chip today is to
+other settings. Plugins run out of process. Before leases, a plugin could temporarily
 set `radio_type: none`, restart the whole repeater, use the radio, then put the old type back and
-restart again. That works, but it:
+restart again. This approach:
 
 - takes the dashboard, MQTT, companion links and every other plugin down twice;
 - loses the in-memory state (neighbour table, duplicate cache, counters) twice;
@@ -100,4 +100,4 @@ Release with the same id can retry restoration. Missing closure acknowledgement 
 
 `takeover.py` calls `acquire` with `ttl_s: 120` when GDFU mode starts, `renew` every 30 s while the
 mode is on, and `release` when it leaves (Exit button, idle timeout, max session length, SIGTERM).
-It opens the chip from the returned `hardware` block, so it never needs `config_export` in that mode.
+It opens the chip from the returned `hardware` block, so it never needs `config_export`.

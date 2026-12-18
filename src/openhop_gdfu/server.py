@@ -49,11 +49,16 @@ class Api:
         with self._auth_lock:
             if self._auth_cache.get(key, 0) > now:
                 return True
+        # Snapshot before the request: a listing fetched before a new token was
+        # created must not be allowed to clear its recovery record.
+        pending = self.engine.takeover.check_absent_id
         try:
-            status, _ = self.client.request("GET", "/api/auth/tokens", bearer=bearer, timeout=5)
+            status, listing = self.client.request("GET", "/api/auth/tokens", bearer=bearer, timeout=5)
         except OSError:
             return False
         if status == 200:
+            if pending is not None:
+                self.engine.takeover.confirm_absent(pending, listing)
             with self._auth_lock:
                 self._auth_cache = {k: v for k, v in self._auth_cache.items() if v > now}
                 self._auth_cache[key] = now + AUTH_CACHE_S
@@ -68,10 +73,9 @@ class Api:
             }
         if self._hw_cache and self._hw_cache[0] > time.monotonic():
             return self._hw_cache[1]
-        # While GDFU mode holds the radio the repeater's live config says
-        # radio_type none; report what the session started from instead.
+        # Show the leased hardware even if discovery is temporarily unavailable.
         state = self.engine.takeover.load()
-        if state and isinstance(state.get("hardware"), dict):
+        if state and state.get("method") == "lease" and isinstance(state.get("hardware"), dict):
             from .radio import hardware_summary
 
             info = {"summary": hardware_summary(state["hardware"]), "method": state.get("method")}

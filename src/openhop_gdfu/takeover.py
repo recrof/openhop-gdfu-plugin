@@ -1,23 +1,7 @@
-"""Taking the SX1262 from the repeater, and always giving it back.
+"""Borrow the SX1262 using openHop Repeater radio lease protocol 2.
 
-openHop plugins run in their own process and stock openHop has no API for
-lending a radio to one. Two methods:
-
-restart (works on stock openHop 1.1.x)
-    Save the repeater's radio_type, set it to none through /api/config_import,
-    restart the repeater (it comes back with its dashboard and API but without
-    touching SPI/GPIO), use the chip, then put radio_type back and restart.
-
-lease (needs the proposed /api/radio_lease endpoints, docs/radio-lease-proposal.md)
-    The repeater suspends the mesh and closes the chip in-process, with a TTL
-    it enforces itself; no restart either way. Picked automatically when the
-    repeater offers it.
-
-Giving the radio back must survive anything that can happen to this process,
-so every phase is written to data/takeover.json before it is acted on, and a
-fresh start of the plugin finishes whatever an earlier one left half done.
-Unattended restores (idle timeout, crash recovery, SIGTERM) use a temporary
-API token created at entry and revoked when the radio is back.
+Persist ownership before acquisition so recovery does not depend on a live
+browser session. Never change the repeater configuration or restart its service.
 """
 
 from __future__ import annotations
@@ -36,9 +20,6 @@ from .radio import hardware_summary
 log = logging.getLogger("gdfu.takeover")
 
 TOKEN_NAME = "GDFU Updater (temporary, revoked when the radio is returned)"
-RESTART_WAIT_S = 120
-RESTART_SETTLE_S = 2.0  # the restart is scheduled, not immediate
-POLL_S = 1.5
 # An entry older than this, found at start-up, is abandoned rather than resumed.
 ENTRY_RESUME_WINDOW_S = 300
 
@@ -98,25 +79,19 @@ def _data(payload: dict) -> dict:
     return inner if isinstance(inner, dict) else payload
 
 
-def hardware_from_config(cfg: dict) -> dict:
-    return {
-        "radio_type": cfg.get("radio_type"),
-        "sx1262": cfg.get("sx1262"),
-        "ch341": cfg.get("ch341"),
-        "radio": cfg.get("radio"),
-        "radios": cfg.get("radios"),
-    }
-
-
 class Takeover:
-    """Persisted state machine: off -> entering -> active -> restoring -> off."""
+    """Persisted state machine: off -> entering -> active -> restoring -> revoking -> off."""
 
-    def __init__(self, data_dir: str, client: RepeaterClient, method: str = "auto"):
+    def __init__(self, data_dir: str, client: RepeaterClient):
         self.path = os.path.join(data_dir, "takeover.json")
         self.client = client
-        self.method_pref = method
         self._lock = threading.RLock()
+        # The manager can stop us while acquire() is blocked in HTTP. Protect
+        # the journal independently so shutdown never waits for that request.
+        self._journal = threading.RLock()
+        self._sealed = False
         self.status_note = ""
+        self.check_absent_id: Optional[int] = None
         self.on_note: Optional[Callable[[str], None]] = None
 
     # -- persistence ------------------------------------------------------
@@ -125,14 +100,22 @@ class Takeover:
         try:
             with open(self.path, encoding="utf-8") as fh:
                 state = json.load(fh)
-            return state if isinstance(state, dict) else None
+            if not isinstance(state, dict) or not state:
+                raise ValueError("invalid handover record")
+            return state
         except FileNotFoundError:
             return None
         except (OSError, ValueError):
             log.error("takeover.json unreadable; treating it as an interrupted session")
-            return {"phase": "active", "method": "restart", "corrupt": True}
+            return {"phase": "unknown", "corrupt": True}
 
     def _save(self, state: dict) -> None:
+        with self._journal:
+            if self._sealed:
+                raise TakeoverError("Handover abandoned during shutdown")
+            self._write(state)
+
+    def _write(self, state: dict) -> None:
         tmp = self.path + ".tmp"
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
@@ -159,56 +142,60 @@ class Takeover:
     # -- discovery --------------------------------------------------------
 
     def inspect(self, bearer: str) -> dict:
-        """The repeater's radio as GDFU sees it, and the method that would be used."""
-        if self.method_pref != "restart":
-            status, payload = self.client.request("GET", "/api/radio_lease", bearer=bearer)
-            if status == 200 and payload.get("success") is not False:
-                data = _data(payload)
-                if data.get("protocol_version") != 2:
-                    raise TakeoverError("Update the repeater for radio lease protocol 2")
-                if data.get("supported") is not True:
-                    raise TakeoverError(data.get("reason") or "This radio cannot be leased")
-                hw = data.get("hardware")
-                if not isinstance(hw, dict):
-                    raise TakeoverError("The repeater did not return hardware capabilities")
-                return {"hardware": hw, "summary": hardware_summary(hw), "method": "lease"}
-            if status != 404 or self.method_pref == "lease":
-                raise TakeoverError("The radio lease API is unavailable; no restart handover attempted")
-        payload = self.client.ok("GET", "/api/config_export", bearer=bearer)
-        cfg = _data(payload).get("config") or {}
-        hw = hardware_from_config(cfg)
-        return {"hardware": hw, "summary": hardware_summary(hw), "method": "restart"}
+        """Require protocol 2 before creating a token or touching the radio."""
+        status, payload = self.client.request("GET", "/api/radio_lease", bearer=bearer)
+        data = _data(payload)
+        if status != 200 or payload.get("success") is False or data.get("protocol_version") != 2:
+            raise TakeoverError(f"GDFU requires Repeater radio lease protocol 2 (HTTP {status})")
+        if data.get("supported") is not True:
+            raise TakeoverError(data.get("reason") or "This radio cannot be leased")
+        if self.phase == "fencing":
+            # The previous process could not acknowledge closure. Only the
+            # host, not a timeout or a successful token DELETE, proves return.
+            if data.get("state") != "idle" or _data(self.client.ok(
+                "GET", "/api/stats", bearer=bearer
+            )).get("radio_status") != "ok":
+                raise TakeoverError("Waiting for Repeater to recover the previous radio lease")
+            with self._lock:
+                if self.phase == "fencing":
+                    self._clear()
+        hw = data.get("hardware")
+        if not isinstance(hw, dict):
+            raise TakeoverError("The repeater did not return hardware capabilities")
+        return {"hardware": hw, "summary": hardware_summary(hw), "method": "lease"}
 
     # -- entry ------------------------------------------------------------
 
     def acquire(self, bearer: str) -> dict:
         """Take the radio. Returns the hardware config the plugin opens it with."""
         with self._lock:
-            if self.load():
-                raise TakeoverError("a previous GDFU session has not finished returning the radio")
+            if self._sealed or self.phase not in ("off", "fencing"):
+                raise TakeoverError("a previous GDFU session has not finished cleanup")
             info = self.inspect(bearer)
             if not info["summary"]["supported"]:
                 raise TakeoverError(info["summary"]["reason"])
-            hw, method = info["hardware"], info["method"]
+            hw = info["hardware"]
             created = self.client.ok("POST", "/api/auth/tokens", body={"name": TOKEN_NAME}, bearer=bearer)
             token, token_id = created.get("token"), created.get("token_id")
-            if not token:
-                raise TakeoverError("the repeater did not issue an API token")
+            if not token or type(token_id) is not int or token_id <= 0:
+                raise TakeoverError("Repeater did not return a usable token and ID; check API tokens")
             state = {
                 "phase": "entering",
-                "method": method,
-                "original_radio_type": hw.get("radio_type"),
+                "method": "lease",
                 "token": token,
                 "token_id": token_id,
                 "hardware": hw,
                 "started_at": time.time(),
             }
-            self._save(state)
             try:
-                if method == "lease":
-                    self._lease_acquire(state)
-                else:
-                    self._restart_acquire(state)
+                self._save(state)
+            except (OSError, TakeoverError):
+                # No lease requested yet. Do not strand a credential on a full disk.
+                if not self._revoke(state):
+                    self._note("Cannot save or revoke the temporary token; revoke it in Repeater")
+                raise
+            try:
+                self._lease_acquire(state)
             except Exception as exc:
                 self._note(f"Could not take the radio ({exc}); giving it back")
                 self.release(reason="entry failed")
@@ -218,52 +205,25 @@ class Takeover:
             self._save(state)
             return state["hardware"]
 
-    def _restart_acquire(self, state: dict) -> None:
-        key = state["token"]
-        self._note("Switching the repeater's radio off (radio_type: none)")
-        self.client.ok("POST", "/api/config_import", body={"config": {"radio_type": "none"}}, api_key=key)
-        self._note("Restarting the repeater without its radio")
-        self.client.ok("POST", "/api/restart_service", body={}, api_key=key)
-        self._wait_radio_status(key, {"disabled"}, "the repeater to come back without its radio")
-
     def resume_entry(self, state: dict) -> dict:
-        """Finish an entry an earlier process started (Docker restarts the container)."""
+        """Recover an interrupted lease grant only for the original owner."""
         with self._lock:
-            if state.get("method") == "restart":
-                self._wait_radio_status(state["token"], {"disabled"}, "the repeater to come back without its radio")
-            else:
-                lease = _data(self.client.ok("GET", "/api/radio_lease", api_key=state["token"]))
-                if (lease.get("protocol_version") != 2 or lease.get("state") != "leased"
-                        or lease.get("holder") != "gdfu.updater" or not lease.get("lease_id")):
-                    raise TakeoverError("The original radio lease is no longer available")
-                # Renew before opening hardware: status alone may describe an expired TTL.
-                self.client.ok("POST", "/api/radio_lease/renew",
-                               body={"lease_id": lease["lease_id"], "ttl_s": 120},
-                               api_key=state["token"])
-                state["lease_id"] = lease["lease_id"]
-                state["hardware"] = lease["hardware"]
+            if state.get("method") != "lease":
+                raise TakeoverError("Cannot resume a non-lease handover")
+            lease = _data(self.client.ok("GET", "/api/radio_lease", api_key=state["token"]))
+            if (lease.get("protocol_version") != 2 or lease.get("state") != "leased"
+                    or lease.get("holder") != "gdfu.updater" or not lease.get("lease_id")):
+                raise TakeoverError("The original radio lease is no longer available")
+            # Renew before opening hardware: status alone may describe an expired TTL.
+            self.client.ok("POST", "/api/radio_lease/renew",
+                           body={"lease_id": lease["lease_id"], "ttl_s": 120},
+                           api_key=state["token"])
+            state["lease_id"] = lease["lease_id"]
+            state["hardware"] = lease["hardware"]
             state["phase"] = "active"
             state["active_at"] = time.time()
             self._save(state)
             return state["hardware"]
-
-    def _wait_radio_status(self, key: str, wanted: set, what: str) -> None:
-        deadline = time.monotonic() + RESTART_WAIT_S
-        last = None
-        time.sleep(RESTART_SETTLE_S)
-        while time.monotonic() < deadline:
-            try:
-                status, payload = self.client.request("GET", "/api/stats", api_key=key, timeout=5)
-                if status == 200:
-                    last = _data(payload).get("radio_status")
-                    if last in wanted:
-                        return
-            except OSError:
-                last = "restarting"
-            time.sleep(POLL_S)
-        raise TakeoverError(f"timed out waiting for {what} (radio status: {last})")
-
-    # -- lease (proposed upstream API) ------------------------------------
 
     def _lease_acquire(self, state: dict) -> None:
         self._note("Asking the repeater to lend its radio")
@@ -295,62 +255,109 @@ class Takeover:
     # -- return -----------------------------------------------------------
 
     def release(self, reason: str = "", wait: bool = True) -> bool:
-        """Give the radio back. True when the repeater confirmed it has it again."""
+        """Only finish after the host confirms radio return and credential cleanup."""
         with self._lock:
+            if self._sealed:
+                return False
             state = self.load()
             if not state:
                 return True
-            key = state.get("token")
+            if state.get("method") != "lease" or not state.get("token"):
+                self._note("Unknown or legacy handover. Check the radio and temporary token manually.")
+                return False
+            if state.get("phase") == "revoking":
+                return self._finish_cleanup(state)
+            key = state["token"]
             if state.get("phase") != "restoring":
                 state["phase"] = "restoring"
                 state["restore_reason"] = reason
                 self._save(state)
-            if not key:
-                self._note("No API token saved: set radio_type back by hand in the dashboard")
-                return False
             try:
-                if state.get("method") == "lease":
-                    confirmed = False
-                    if not state.get("lease_id"):
-                        status = _data(self.client.ok("GET", "/api/radio_lease", api_key=key))
-                        if status.get("holder") == "gdfu.updater" and status.get("lease_id"):
-                            state["lease_id"] = status["lease_id"]
-                            self._save(state)
-                    if state.get("lease_id"):
-                        result = _data(self.client.ok(
-                            "POST", "/api/radio_lease/release",
-                            body={"lease_id": state["lease_id"], "radio_closed": True}, api_key=key, timeout=75
-                        ))
-                        confirmed = result.get("state") == "idle" and result.get("radio_status") == "ok"
-                    elif status.get("state") == "idle":
-                        stats = _data(self.client.ok("GET", "/api/stats", api_key=key))
-                        confirmed = stats.get("radio_status") == "ok"
-                    if not confirmed:
-                        return False
-                    wanted = {"ok"}
-                else:
-                    original = state.get("original_radio_type") or "sx1262"
-                    if not state.get("restart_sent"):
-                        self._note(f"Giving the radio back to the repeater (radio_type: {original})")
-                        self.client.ok(
-                            "POST", "/api/config_import", body={"config": {"radio_type": original}}, api_key=key
-                        )
-                        self.client.ok("POST", "/api/restart_service", body={}, api_key=key)
-                        state["restart_sent"] = True
+                confirmed = False
+                if not state.get("lease_id"):
+                    status = _data(self.client.ok("GET", "/api/radio_lease", api_key=key))
+                    if status.get("holder") == "gdfu.updater" and status.get("lease_id"):
+                        state["lease_id"] = status["lease_id"]
                         self._save(state)
-                    wanted = {"ok", "degraded"}
-                if not wait and not (state.get("method") == "lease" and confirmed):
+                if state.get("lease_id"):
+                    result = _data(self.client.ok(
+                        "POST", "/api/radio_lease/release",
+                        body={"lease_id": state["lease_id"], "radio_closed": True}, api_key=key, timeout=75 if wait else 3
+                    ))
+                    confirmed = result.get("state") == "idle" and result.get("radio_status") == "ok"
+                elif status.get("state") == "idle":
+                    stats = _data(self.client.ok("GET", "/api/stats", api_key=key))
+                    confirmed = stats.get("radio_status") == "ok"
+                if not confirmed:
                     return False
-                if state.get("method") != "lease" or not confirmed:
-                    self._wait_radio_status(key, wanted, "the repeater to take its radio back")
             except (TakeoverError, OSError) as exc:
                 self._note(f"Returning the radio is not finished yet: {exc}")
                 return False
-            try:
-                if state.get("token_id") is not None:
-                    self.client.request("DELETE", f"/api/auth/tokens/{state['token_id']}", api_key=key)
-            except OSError:
-                log.warning("could not revoke the temporary API token", exc_info=True)
-            self._clear()
-            self._note("The repeater has its radio back")
-            return True
+            # Persist the boundary before DELETE: a retry must never release the
+            # lease again or interfere with a subsequent borrower.
+            state["phase"] = "revoking"
+            self._save(state)
+            return self._finish_cleanup(state)
+
+    def _revoke(self, state: dict) -> bool:
+        token_id = state.get("token_id")
+        if type(token_id) is not int or token_id <= 0:
+            return False
+        try:
+            status, payload = self.client.request(
+                "DELETE", f"/api/auth/tokens/{token_id}", api_key=state["token"], timeout=2
+            )
+        except OSError:
+            return False
+        # If the DELETE reply was lost the credential may be gone. Require a
+        # separate, authenticated dashboard listing before forgetting it.
+        self.check_absent_id = token_id if status == 401 else None
+        # A failed storage operation can also produce a 404 on Repeater.
+        return 200 <= status < 300 and payload.get("success") is True
+
+    def confirm_absent(self, token_id: int, listing: dict) -> None:
+        tokens = listing.get("tokens")
+        if listing.get("success") is not True or not isinstance(tokens, list):
+            return
+        if any(not isinstance(t, dict) or type(t.get("id")) is not int or t["id"] == token_id for t in tokens):
+            return
+        with self._lock:
+            state = self.load()
+            if (state and state.get("phase") == "revoking"
+                    and state.get("token_id") == self.check_absent_id == token_id):
+                self._record_revoked(state)
+
+    def _finish_cleanup(self, state: dict) -> bool:
+        if not self._revoke(state):
+            self._note("Temporary API token cleanup pending. Retrying.")
+            return False
+        self._record_revoked(state)
+        return True
+
+    def _record_revoked(self, state: dict) -> None:
+        with self._journal:
+            self.check_absent_id = None
+            if state.get("needs_fence"):
+                self._write({"method": "lease", "phase": "fencing"})
+                self._note("Waiting for Repeater to confirm radio recovery")
+            elif not self._sealed:
+                self._clear()
+                self._note("The repeater has its radio back")
+
+    def retire_on_stop(self) -> None:
+        """Last chance to revoke our key before process exit, not a release.
+
+        On a blocked open/acquire or host-initiated expiry the managed host
+        must wait for this process to exit before it can restore the radio.
+        Never send radio_closed here. Check recovery on next discovery.
+        """
+        with self._journal:
+            self._sealed = True
+            state = self.load()
+            if not state or state.get("method") != "lease" or not state.get("token"):
+                return
+            if state.get("phase") == "revoking":
+                return  # The failed DELETE is already saved for retry on startup.
+            state.update(phase="revoking", needs_fence=True)
+            self._write(state)
+        self._finish_cleanup(state)

@@ -20,7 +20,7 @@ from typing import Callable, Optional
 from . import protocol as p
 from .firmware import FirmwarePackage
 from .radio import RadioError
-from .takeover import Takeover, TakeoverError
+from .takeover import ENTRY_RESUME_WINDOW_S, Takeover, TakeoverError
 
 log = logging.getLogger("gdfu.engine")
 
@@ -63,6 +63,8 @@ class GdfuEngine:
         self._lock = threading.RLock()
         self._radio_lock = threading.Lock()
         self._leave_lock = threading.Lock()
+        self._stopping = threading.Event()
+        self._entry_thread: Optional[threading.Thread] = None
         self._stop_listen = threading.Event()
         self._cancel_job = threading.Event()
         self._threads: list[threading.Thread] = []
@@ -140,12 +142,14 @@ class GdfuEngine:
 
     def enter(self, bearer: str, profile: Optional[int] = None, tx_power: Optional[int] = None) -> None:
         with self._lock:
+            if self._stopping.is_set():
+                raise TakeoverError("Plugin is stopping")
             if self.mode != "off":
                 raise TakeoverError(f"GDFU mode is already {self.mode}")
             self._apply_settings(profile, tx_power)
             self.error = None
             self._set_mode("entering")
-        self._spawn(lambda: self._enter(bearer), "gdfu-enter")
+            self._entry_thread = self._spawn(lambda: self._enter(bearer), "gdfu-enter")
 
     def _enter(self, bearer: Optional[str], resume_state: Optional[dict] = None) -> None:
         try:
@@ -156,25 +160,32 @@ class GdfuEngine:
                 hw = self.takeover.resume_entry(resume_state)
             else:
                 hw = self.takeover.acquire(bearer)
+            if self._stopping.is_set():
+                raise TakeoverError("Plugin stopped during radio acquisition")
             radio = self.radio_factory(hw)
             self.radio = radio  # Entry failures must close partially opened hardware too.
             radio.open()
+            if self._stopping.is_set():
+                raise TakeoverError("Plugin stopped while opening the radio")
             radio.configure(p.PROFILES[self.profile]["freq_hz"], self.tx_power)
             self.entered_at = time.time()
-            self.touch()
-            self._log(
-                f"GDFU mode on: listening on {p.PROFILES[self.profile]['label']} at {self.tx_power} dBm. "
-                "The repeater is not repeating until GDFU mode ends."
-            )
-            self._stop_listen.clear()
-            self._set_mode("ready")
-            self._spawn(self._listen_loop, "gdfu-listen")
+            with self._lock:
+                if self._stopping.is_set():
+                    raise TakeoverError("Plugin stopped during radio setup")
+                self.touch()
+                self._log(
+                    f"GDFU mode on: listening on {p.PROFILES[self.profile]['label']} at {self.tx_power} dBm. "
+                    "The repeater is not repeating until GDFU mode ends."
+                )
+                self._stop_listen.clear()
+                self._set_mode("ready")
+                self._spawn(self._listen_loop, "gdfu-listen")
         except Exception as exc:  # noqa: BLE001 - every failure must end in "off"
             self.error = str(exc)
             self._log(f"Could not start GDFU mode: {exc}", "error")
             closed = self._close_radio()
             if not self.settings.get("simulate"):
-                returned = closed and self.takeover.release(reason="entry failed")
+                returned = closed and self.takeover.release(reason="entry failed", wait=not self._stopping.is_set())
             else:
                 returned = closed
             self.entered_at = None
@@ -244,9 +255,26 @@ class GdfuEngine:
         return True
 
     def shutdown(self) -> None:
-        """SIGTERM: give the radio back without waiting for the repeater to restart."""
-        if self.mode in ("ready", "flashing", "leaving"):
+        """SIGTERM: close the radio before returning the lease."""
+        with self._lock:
+            self._stopping.set()
+            if self.mode == "off":
+                return
+            self._set_mode("leaving")
+            entry = self._entry_thread
+        # The entry worker owns any partially opened handle. Never claim it
+        # closed while open() or the lease request could still complete.
+        if entry is not None and entry.is_alive():
+            entry.join(timeout=2)
+            if entry.is_alive():
+                self._log("Entry still in progress. Repeater must fence this process.", "warning")
+                if not self.settings.get("simulate"):
+                    self.takeover.retire_on_stop()
+                return
+        if self.mode != "off":
             self._leave("plugin stopping", wait=False)
+            if self.mode != "off" and not self.settings.get("simulate"):
+                self.takeover.retire_on_stop()
 
     def recover(self) -> None:
         """At start-up, finish whatever an earlier process left half done."""
@@ -255,26 +283,24 @@ class GdfuEngine:
         state = self.takeover.load()
         if not state:
             return
+        if state.get("phase") == "fencing":
+            self._log("Radio recovery will be checked when the dashboard connects")
+            return
+        if state.get("method") != "lease" or not state.get("token"):
+            self.error = "Unfinished legacy or unreadable handover. Check the radio and temporary token before upgrading."
+            self._log(self.error, "error")
+            return
         phase = state.get("phase")
         age = time.time() - float(state.get("started_at") or 0)
-        if phase == "entering" and age < 300:
-            self._log("Resuming GDFU mode entry (the plugin was restarted while the repeater restarted)")
+        if phase == "entering" and age < ENTRY_RESUME_WINDOW_S:
+            self._log("Recovering an interrupted radio lease")
             self._set_mode("entering")
-            self._spawn(lambda: self._enter(None, resume_state=state), "gdfu-enter")
+            self._entry_thread = self._spawn(lambda: self._enter(None, resume_state=state), "gdfu-enter")
             return
-        self._log(f"Found an unfinished GDFU session ({phase}); giving the radio back to the repeater")
+        self._log(f"Recovering an unfinished GDFU session ({phase})")
         self._set_mode("leaving")
-
-        def restore():
-            returned = False
-            for attempt in range(20):
-                if self.takeover.release(reason="recovered after plugin restart"):
-                    returned = True
-                    break
-                time.sleep(min(60, 5 * (attempt + 1)))
-            self._set_mode("off" if returned else "leaving")
-
-        self._spawn(restore, "gdfu-recover")
+        # Share the normal leave lock and watchdog, not a second retry loop.
+        self._spawn(lambda: self._leave("plugin recovery"), "gdfu-recover")
 
     def _apply_settings(self, profile, tx_power) -> None:
         if profile is not None:
@@ -449,8 +475,7 @@ class GdfuEngine:
     def _watchdog_loop(self) -> None:
         renew_at = 0.0
         retry_at = 0.0
-        while True:
-            time.sleep(1.0)
+        while not self._stopping.wait(1.0):
             try:
                 if self.mode == "ready":
                     now = time.time()
@@ -464,7 +489,7 @@ class GdfuEngine:
                     renew_at = time.monotonic() + 30
                     if not self.settings.get("simulate"):
                         self._renew_lease()
-                if self.mode == "leaving" and time.monotonic() >= retry_at:
+                if self.mode == "leaving" and not self._stopping.is_set() and time.monotonic() >= retry_at:
                     retry_at = time.monotonic() + 5
                     self._leave("retry radio return", wait=False)
             except Exception:  # noqa: BLE001

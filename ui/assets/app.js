@@ -188,10 +188,16 @@ const MODE_TEXT = {
   leaving: ['Returning the radio…', 'busy'],
 };
 
+function modeText(s) {
+  if (s.takeover.phase === 'revoking') return ['Cleaning up API token…', 'busy'];
+  if (s.takeover.phase === 'fencing') return ['Checking radio recovery…', 'busy'];
+  return MODE_TEXT[s.mode] || [s.mode, ''];
+}
+
 function render() {
   const s = state.status;
   if (!s) return;
-  const [text, tone] = MODE_TEXT[s.mode] || [s.mode, ''];
+  const [text, tone] = modeText(s);
   const pill = $('#mode-pill');
   pill.textContent = s.simulate ? `${text} (simulation)` : text;
   pill.dataset.tone = tone;
@@ -213,14 +219,14 @@ function hardwareReason() {
 function renderActions(s) {
   let html;
   const reason = hardwareReason();
-  if (s.mode === 'off') {
+  if (s.mode === 'off' && s.takeover.phase === 'off') {
     html = `<button class="btn-primary" data-act="enter" ${reason || state.busy ? 'disabled' : ''} title="${esc(reason || '')}">Enter GDFU mode</button>`;
   } else if (s.mode === 'ready') {
     html = `<button class="btn-danger" data-act="exit" ${state.busy ? 'disabled' : ''}>Exit GDFU mode</button>`;
   } else if (s.mode === 'flashing') {
     html = `<button class="btn-danger" disabled title="A transfer is running: cancel it first">Exit GDFU mode</button>`;
   } else {
-    html = `<button class="btn-secondary" disabled>${esc(MODE_TEXT[s.mode]?.[0] || s.mode)}</button>`;
+    html = `<button class="btn-secondary" disabled>${esc(modeText(s)[0])}</button>`;
   }
   if (setHtml('mode-actions', html)) {
     $('[data-act="enter"]')?.addEventListener('click', onEnter);
@@ -246,9 +252,13 @@ function renderBanner(s) {
           (hard != null && hard > idle ? ` It gets it back in ${fmtDuration(hard)} at the latest.` : '');
     parts.push(`<div class="gdfu-banner"><span><strong>The mesh is off the air.</strong> This repeater is not repeating while GDFU mode is on. ${auto}</span></div>`);
   }
-  if (s.mode === 'entering' || s.mode === 'leaving' || s.takeover.phase === 'restoring') {
-    const note = s.takeover.note || (s.mode === 'entering' ? 'Taking the radio from the repeater' : 'Giving the radio back to the repeater');
-    parts.push(`<div class="gdfu-banner" data-tone="info"><span>${esc(note)}… the dashboard may be briefly unreachable while the repeater restarts.</span></div>`);
+  if (s.takeover.phase === 'revoking') {
+    parts.push('<div class="gdfu-banner" data-tone="warn"><span>Temporary API token cleanup is pending. GDFU will retry before allowing another session.</span></div>');
+  } else if (s.takeover.phase === 'fencing') {
+    parts.push('<div class="gdfu-banner" data-tone="warn"><span>Waiting for Repeater to confirm the radio is back after the previous session.</span></div>');
+  } else if (s.mode === 'entering' || s.mode === 'leaving' || s.takeover.phase === 'restoring') {
+    const note = s.takeover.note || (s.mode === 'entering' ? 'Requesting the radio lease…' : 'Returning the radio…');
+    parts.push(`<div class="gdfu-banner" data-tone="info"><span>${esc(note)}</span></div>`);
   }
   setHtml('banner', parts.join(''));
   $('#banner').style.display = parts.length ? '' : 'none';
@@ -274,8 +284,7 @@ function renderRadio(s) {
   const changed = Number(profile) !== s.profile || Number(power) !== s.tx_power;
   const locked = s.mode === 'flashing' || s.mode === 'entering' || s.mode === 'leaving';
   const methodText = {
-    restart: 'Restarts the repeater without its radio on entry and with it on exit (about 20 s each).',
-    lease: 'Borrows the radio through the repeater’s radio lease API: no restart.',
+    lease: 'Repeater radio lease (protocol 2).',
     simulation: 'Simulation: the radio is never touched.',
   }[method] || '';
   const html = `
@@ -325,7 +334,7 @@ function renderTargets(s) {
   const rows = s.targets;
   if (state.selectedTarget && !rows.some((t) => t.id === state.selectedTarget) && s.mode !== 'flashing') state.selectedTarget = null;
   let body;
-  if (s.mode === 'off' || s.mode === 'entering') {
+  if (s.mode === 'off' || s.mode === 'entering' || s.mode === 'leaving') {
     body = `<div class="gdfu-empty"><p>Targets are heard only while GDFU mode is on.</p></div>`;
   } else if (!rows.length) {
     body = `<div class="gdfu-empty"><p>Listening on ${esc(s.profiles.find((p) => p.id === s.profile)?.label)}…</p>
@@ -529,14 +538,12 @@ async function onEnter() {
   const profile = Number(state.draft.profile ?? s.profile);
   const tx_power = Number(state.draft.tx_power ?? s.tx_power);
   const prof = s.profiles.find((p) => p.id === profile);
-  const method = state.hardware?.method;
   const ok = await confirmDialog({
     title: 'Take this repeater off the mesh?',
     danger: true,
     confirm: 'Enter GDFU mode',
     body: `
       <p>While GDFU mode is on, this repeater <strong>does not repeat</strong>: its radio is on ${esc(prof?.label)} in GFSK, listening for GDFU targets.</p>
-      ${method === 'restart' ? '<p>The repeater restarts without its radio now, and restarts with it when GDFU mode ends. The dashboard is unreachable for a few seconds each time.</p>' : ''}
       <p>The radio goes back to the repeater when you press Exit, after ${Math.round(s.idle_timeout_s / 60)} minutes without this page open, or if the plugin stops.</p>`,
   });
   if (!ok) return;
@@ -602,7 +609,6 @@ async function poll() {
       fatal('<p>Your dashboard session has expired.</p><p><a href="/" class="btn-primary" style="display:inline-block;margin-top:.5rem">Sign in again</a></p>');
       return;
     }
-    // The repeater restarts during hand-off; the API itself stays up.
     toast(`Lost contact with the GDFU service (${e.message}); retrying…`);
     delay = 3000;
   }

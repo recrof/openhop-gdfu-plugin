@@ -23,7 +23,6 @@ DEFAULTS = {
     "api_bind": "0.0.0.0",  # nosec B104 - the browser must reach it; every call is authenticated
     "public_api_url": "",
     "repeater_url": "http://127.0.0.1:8000",
-    "takeover": "auto",
     "idle_timeout_minutes": 10,
     "max_session_minutes": 60,
     "default_profile": 2,
@@ -64,7 +63,7 @@ def main() -> int:
     os.makedirs(data_dir, exist_ok=True)
     settings = load_settings(data_dir)
     client = RepeaterClient(settings["repeater_url"])
-    takeover = Takeover(data_dir, client, settings["takeover"])
+    takeover = Takeover(data_dir, client)
     library = FirmwareLibrary(data_dir)
 
     if settings.get("simulate"):
@@ -85,18 +84,19 @@ def main() -> int:
     dev_no_auth = os.environ.get("OPENHOP_GDFU_DEV_NO_AUTH") == "1" and settings["api_bind"] in ("127.0.0.1", "::1")
     if dev_no_auth:
         log.warning("Development mode: the API accepts unauthenticated requests on loopback")
-    httpd = serve(api, settings["api_bind"], int(settings["api_port"]), dev_no_auth)
 
     stop = threading.Event()
 
     def on_signal(signum, _frame):
         log.info("signal %s: stopping", signum)
         stop.set()
+        dirty.set()  # Wake the snapshot wait within the manager's stop deadline.
 
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGINT, on_signal)
 
     engine.recover()
+    httpd = serve(api, settings["api_bind"], int(settings["api_port"]), dev_no_auth)
     while not stop.is_set():
         write_runtime(
             data_dir,
