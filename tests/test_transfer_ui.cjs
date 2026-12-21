@@ -26,3 +26,10 @@ assert.match(done, /Modem busy retries: 2/);
 assert.match(done, /42 of 2340 .*1\.79%/);
 assert.doesNotMatch(render({ state: 'done', resends: 1 }), /Modem busy/);
 console.log('PASS transfer counters and escaped failure details');
+
+// Power is a plugin setting, not a per-flash override.
+assert.doesNotMatch(app, /id="target-power"|body\.target_tx_power/);
+vm.runInContext(`state.hardware = {method:'lease', summary:{radio_type:'modem_tcp',supported:true}};
+  renderRadio({mode:'ready',modem:true,profile:3,profiles:[],default_tx_power:22,tx_power:null});`, context);
+assert.match(card.innerHTML, /22 dBm/);
+assert.doesNotMatch(card.innerHTML, /adjust when confirming|target request 10 dBm/);

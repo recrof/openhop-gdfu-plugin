@@ -501,6 +501,35 @@ def modem(request, engine, broker):
     return start(engine, broker)
 
 
+@pytest.mark.parametrize("kind", ["modem_tcp", "modem_usb"])
+@pytest.mark.parametrize("power", [10, 17, 22])
+def test_modem_target_power_from_plugin_settings(tmp_path, broker, kind, power):
+    from openhop_gdfu.service import load_settings
+
+    for view in (broker.client.info, broker.client.hw, broker.client.grant):
+        view["radio_type"] = kind
+    (tmp_path / "config.json").write_text(json.dumps({"default_tx_power": power}))
+    engine = GdfuEngine(load_settings(tmp_path), broker, lambda hw: None)
+    try:
+        modem = start(engine, broker)
+        assert engine.status()["default_tx_power"] == power and engine.status()["tx_power"] is None
+        image = flash_image(engine, modem)
+        wait_for(lambda: engine.mode != "flashing")
+        assert engine.job["state"] == "done" and modem.target.flashed == image
+        assert [f.type for f in modem.sent[:3]] == [p.START, p.SET_TX_POWER, p.DATA]
+        assert modem.sent[1].payload == bytes([power])
+    finally:
+        engine.shutdown()
+
+
+@pytest.mark.parametrize("power", [9, 23, 10.5, True])
+def test_invalid_modem_target_setting_blocks_start(modem, engine, power):
+    engine.default_tx_power = power
+    with pytest.raises(ValueError, match="Target TX power"):
+        flash_image(engine, modem)
+    assert engine.mode == "ready" and engine.job is None and not modem.sent
+
+
 def tx_result(service, status, **changes):
     data = {"tag": service.tagged[-1], "status": status, "rearm_us": None}
     return 200, {"success": True, "data": {**data, **changes}}

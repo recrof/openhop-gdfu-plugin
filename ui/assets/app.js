@@ -358,7 +358,8 @@ function renderRadio(s) {
       ${picking && !selectedRadio() ? '' : modem ? `
         <dl class="gdfu-kv">
           <dt>GFSK profile</dt><dd>3 · 915.000 MHz (fixed)</dd>
-          <dt>TX power</dt><dd>Modem firmware controls local power · target request 10 dBm</dd>
+          <dt>Local TX power</dt><dd>Controlled by modem firmware</dd>
+          <dt>Target TX request</dt><dd>${esc(s.default_tx_power)} dBm · plugin settings</dd>
           ${s.rearm_us != null ? `<dt>Last TX to RX</dt><dd>${esc(s.rearm_us)} µs (local only)</dd>` : ''}
         </dl>
         ${bandWarning(s)}
@@ -569,6 +570,7 @@ function renderFlash(s) {
             <span>RF resends: ${esc(job.resends ?? 0)}</span>
             ${job.modem_busy_retries != null ? `<span>Modem busy retries: ${esc(job.modem_busy_retries)}</span>` : ''}
           </div>` : ''}
+        ${job.target_tx_power != null ? `<span class="gdfu-muted gdfu-small">Target TX request: ${esc(job.target_tx_power)} dBm</span>` : ''}
         ${linkHtml(job)}
         ${job.error ? `<p class="${job.state === 'unconfirmed' ? 'gdfu-warn-text' : 'gdfu-err-text'} gdfu-small" style="margin:0">${esc(job.error)}</p>` : ''}
         ${job.state === 'failed' || job.state === 'cancelled' ? '<p class="gdfu-muted gdfu-small" style="margin:0">START may have erased the application. Check the target and bootloader before attempting another transfer.</p>' : ''}

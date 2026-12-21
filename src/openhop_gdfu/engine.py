@@ -57,7 +57,8 @@ class GdfuEngine:
         self.mode = "off"
         self.error: Optional[str] = None
         self._native_profile = int(settings.get("default_profile", p.DEFAULT_PROFILE))
-        self.tx_power = int(settings.get("default_tx_power", p.TX_POWER_DEFAULT))
+        self.default_tx_power = settings.get("default_tx_power", p.TX_POWER_DEFAULT)
+        self.tx_power = int(self.default_tx_power)
         self.targets: dict[int, dict] = {}
         self.job: Optional[dict] = None
         self.entered_at: Optional[float] = None
@@ -144,6 +145,7 @@ class GdfuEngine:
                 "mesh_frequency_hz": lease.get("frequency_hz"),
                 "rearm_us": getattr(self.radio, "rearm_us", None),
                 "tx_power": None if self.modem else self.tx_power,
+                "default_tx_power": self.default_tx_power,
                 "tx_power_range": [p.TX_POWER_MIN, p.TX_POWER_MAX],
                 "entered_at": self.entered_at,
                 "deadline": self.deadline(),
@@ -437,6 +439,10 @@ class GdfuEngine:
         with self._lock:
             if self.mode != "ready":
                 raise TakeoverError("enter GDFU mode first" if self.mode == "off" else f"GDFU mode is {self.mode}")
+            # Freeze the remote request for this job. Native radios keep both ends paired.
+            power = self.default_tx_power if self.modem else self.tx_power
+            if self.modem and (type(power) is not int or not p.TX_POWER_MIN <= power <= p.TX_POWER_MAX):
+                raise ValueError(f"Target TX power must be an integer from {p.TX_POWER_MIN} to {p.TX_POWER_MAX} dBm")
             self._cancel_job.clear()
             self.job = {
                 "state": "starting",
@@ -459,9 +465,9 @@ class GdfuEngine:
                 "error": None,
             }
             if self.modem:
-                self.job.update(modem_busy_retries=0, last_modem_busy=None)
+                self.job.update(modem_busy_retries=0, last_modem_busy=None, target_tx_power=power)
             self._set_mode("flashing")
-        self._spawn(lambda: self._flash(target_id, pkg), "gdfu-flash")
+        self._spawn(lambda: self._flash(target_id, pkg, power), "gdfu-flash")
 
     def cancel(self) -> None:
         with self._lock:
@@ -477,8 +483,8 @@ class GdfuEngine:
                 self.job.update(kw)
         self.on_change()
 
-    def _flash(self, target_id: int, pkg: FirmwarePackage) -> None:
-        session = _Session(self, target_id)
+    def _flash(self, target_id: int, pkg: FirmwarePackage, target_power: int) -> None:
+        session = _Session(self, target_id, target_power)
         try:
             with self._radio_lock:
                 # A known chip state, as GDFU Updater does before every session.
@@ -560,12 +566,12 @@ class GdfuEngine:
 class _Session:
     """One stop-and-wait transfer, as GDFU Updater's transport_gdfu.c runs it."""
 
-    def __init__(self, engine: GdfuEngine, target_id: int):
+    def __init__(self, engine: GdfuEngine, target_id: int, target_power: int):
         self.e = engine
         self.radio = engine.radio
         self.target_id = target_id
         self.profile = engine.profile
-        self.target_power = p.TX_POWER_DEFAULT if engine.modem else engine.tx_power
+        self.target_power = target_power
         self.session_id = 0
         while self.session_id == 0:
             self.session_id = secrets.randbits(64)
@@ -768,7 +774,8 @@ class _Session:
             started = True
 
             # This GDFU command controls the remote bootloader, not the modem.
-            # Request the protocol default on modem links; local power is fixed.
+            if e.modem:
+                e._log(f"Requesting target TX power: {self.target_power} dBm for this transfer")
             rc = self.exchange(
                 self.frame(p.SET_TX_POWER, payload=bytes([self.target_power])), p.CONTROL_TIMEOUT_MS, p.MAX_RETRIES
             )

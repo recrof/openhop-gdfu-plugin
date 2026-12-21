@@ -138,6 +138,10 @@ increasing tag (1–65535 across jobs). The engine serializes packet access. It 
 tag and status 0 as local completion only, then checks the GDFU reply from the RX queue. A normal
 remote ACK timeout can repeat a confirmed send with a **new** local tag.
 
+On modem leases, use the plugin’s `default_tx_power` (integer 10–22 dBm) for the target.
+Validate it before START and send SET_TX_POWER after the START ACK. The job reports the
+request, not measured output. No per-flash or local modem power override.
+
 For image DATA only, a successful `gfsk_tx` envelope with the exact integer tag, integer
 `status` 3 (`ERR_RADIO_BUSY`) or 14 (`ERR_CHANNEL_BUSY`), and `rearm_us: null` means the
 modem refused this request before transmission. Core consumes the tag even on immediate

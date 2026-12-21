@@ -67,8 +67,10 @@ serial port with device permissions for USB, or an authenticated connection for 
 HTTP API, **not** the modem. No modem port, address or token belongs in the plugin.
 
 1. Check the antenna and permitted power. Use a target bootloader built for **profile 3 (915 MHz)**.
-   The modem firmware sets local TX power; GDFU requests 10 dBm from the target. The plugin's
-   profile and power defaults apply only to native radios and simulation.
+   Modem firmware controls local TX power. The bootloader’s reply power comes from
+   `default_tx_power` in plugin settings (10–22 dBm, default 10). Restart the plugin after
+   changing it. The Radio card shows the configured request, not measured output.
+   The request is sent after START, not during discovery. It does not set normal LoRa power.
 2. **Enter GDFU mode** requests a transmit-enabled lease. The plugin only listens until you
    select a target and confirm **Flash**. Use a beacon, never a trial flash, to check discovery:
    the target can erase its application before acknowledging START.
@@ -161,7 +163,7 @@ The plugin's venv pulls `openhop_core[hardware]>=1.1.4` (Linux only) for the SX1
 | `idle_timeout_minutes` | `10`                    | Return the radio after this long with no GDFU page open (minimum 1).                          |
 | `max_session_minutes`  | `60`                    | Return the radio after this long; a running transfer finishes first (minimum 5).             |
 | `default_profile`      | `2`                     | GDFU profile used when GDFU mode starts.                                                      |
-| `default_tx_power`     | `10`                    | TX power in dBm (10–22).                                                                      |
+| `default_tx_power`     | `10`                    | Integer dBm (10–22): modem target default, or both ends on native. Restart plugin after edits. |
 | `simulate`             | `false`                 | Never touch the radio or the repeater; a simulated target answers. For trying the UI.         |
 | `allowed_origins`      | `[]`                    | Extra browser origins allowed to call the API (same host is always allowed).                  |
 
