@@ -1,23 +1,38 @@
 # GDFU Updater: an openHop Repeater plugin
 
-Flash nRF52 nodes that run the [GDFU bootloader](https://github.com/jbrazio/gdfu) over GFSK, using
-the repeater's own SX1262. It is the same transfer as the GDFU desktop and phone apps (GDFU v1: START →
+Flash nRF52 nodes that run the [GDFU bootloader](https://github.com/jbrazio/gdfu-bootloader) over GFSK, using
+one of the repeater's radios. It is the same transfer as the GDFU desktop and phone apps (GDFU v1: START →
 SET_TX_POWER → init packet → 192-byte DATA frames → FINISH), driven from the repeater dashboard.
 
-> **GDFU mode takes the repeater off the mesh.** The SX1262 cannot do LoRa and GFSK at the same time.
-> While GDFU mode is on, the repeater does not receive or repeat anything. The plugin only takes the
+> **The borrowed radio stops repeating.** A single radio cannot run LoRa and GFSK at once.
+> On a multi-radio repeater the other radios stay active by default. The plugin only takes the
 > radio when you press **Enter GDFU mode**, and gives it back when you press **Exit**, after an idle
 > timeout, after the session limit, or when the plugin stops.
 
+## Target requirements
+
+The node you want to update must already have the **GDFU bootloader** for its board and radio
+band. See the [supported boards and radio profiles](https://github.com/jbrazio/gdfu-bootloader#supported-hardware)
+and [bootloader releases](https://github.com/jbrazio/gdfu-bootloader/releases). Entering GDFU mode
+on the repeater only starts the listener. It does not install the bootloader or switch the target into it.
+
+The target’s **current firmware must support GDFU OTA** to enter that bootloader remotely.
+On MeshCore, `start ota` can start Bluetooth instead. If it does, the plugin won’t hear a GFSK
+beacon. You may need USB access to install compatible firmware first.
+
+The **new application firmware** must match the target board and work with its GDFU bootloader.
+Choose a build with GDFU OTA support so you can start the next update remotely. A valid Nordic
+DFU `.zip` and CRC do not prove board compatibility or GDFU OTA support.
+
 ## What it does
 
-- **Radio card**: shows which radio the repeater has and how it will be handed over; pick the GDFU
+- **Radio card**: shows how the radio is handed over. For a directly attached SX1262, pick the GDFU
   profile (1 = 433.175 MHz, 2 = 864.1 MHz, default; 3 = 915 MHz) and the TX power (10–22 dBm,
   used by both ends).
 - **Targets**: GDFU bootloaders heard on the current profile (beacons), with board, RSSI/SNR and age.
-- **Firmware library**: upload Nordic DFU `.zip` packages (the ones MeshCore publishes for OTA). They are
+- **Firmware library**: upload Nordic DFU `.zip` packages for your target. They are
   checked (manifest, init packet, CRC16, device type, size) and kept on the repeater.
-- **Flash**: one transfer at a time, with progress, cancel (sends ABORT), and a log.
+- **Flash**: one transfer at a time, with progress, cancellation and a log.
 
 The UI reuses the repeater dashboard's own stylesheet (it loads the dashboard's CSS bundle at
 run time) and theme, so cards, buttons, inputs and dialogs look like the rest of openHop.
@@ -25,8 +40,56 @@ run time) and theme, so cards, buttons, inputs and dialogs look like the rest of
 ## Supported hardware
 
 - `radio_type: sx1262` (SPI on the Pi header) and `sx1262_ch341` (USB CH341 adapter).
-- Not supported: KISS/serial modems, multi-radio set-ups, other chips. The plugin refuses to start GDFU
-  mode on those and leaves the repeater alone.
+- `modem_usb` and `modem_tcp`: experimental brokered GFSK on a duplex openHop Modem.
+- KISS, disabled radios and modems known to lack duplex support cannot be used for flashing.
+
+### Choosing a radio
+
+Standalone radios work without a selector. On RF Fabric, pick a loaded endpoint by its exact ID.
+The list shows driver, mesh frequency (when known), default route and unavailable reasons. An
+unknown modem capability is checked when borrowing; it does not mean the modem supports TX.
+A dedicated CH341 adapter needs an explicit serial number or USB bus and address on a multi-radio
+host. A CH341 USB-to-SPI bridge is still a native SX1262, not a USB modem.
+
+**Pause entire mesh** is off by default. Other endpoints keep their routes, so traffic for a
+borrowed default radio or bridge link is not redirected or queued. Check the box to suspend all
+mesh packet delivery and transmission on this repeater, not power off receivers. A one-member
+fabric is selected automatically and always pauses the whole repeater. Exit before switching
+radios. The dashboard shows the effective pause and ID while the lease is active.
+
+### USB and TCP modem setup
+
+Use a Repeater with the [protocol-2 GFSK packet API](https://github.com/yellowcooln/openHop_Repeater/blob/bb25fa127c3219ca6160d940c64a68109be6bde1/docs/modem-gfsk.md),
+[Core duplex support](https://github.com/yellowcooln/pyMC_core/blob/bf63cccacd2c71b825acb501042de8ea532f1e7f/src/openhop_core/hardware/gfsk.py)
+and modem firmware advertising both RX and TX (`0x30`). Configure the modem in Repeater first: use its open
+serial port with device permissions for USB, or an authenticated connection for TCP. It must have working LoRa settings and allow local TX (`monitor` or `forward`, not
+`no_tx`). Run GDFU Updater through the plugin manager. Leave `repeater_url` pointing to Repeater's
+HTTP API, **not** the modem. No modem port, address or token belongs in the plugin.
+
+1. Check the antenna and permitted power. Use a target bootloader built for **profile 3 (915 MHz)**.
+   The modem firmware sets local TX power; GDFU requests 10 dBm from the target. The plugin's
+   profile and power defaults apply only to native radios and simulation.
+2. **Enter GDFU mode** requests a transmit-enabled lease. The plugin only listens until you
+   select a target and confirm **Flash**. Use a beacon, never a trial flash, to check discovery:
+   the target can erase its application before acknowledging START.
+3. A local TX completion is not a target ACK. Progress advances only after the target confirms
+   the expected offset. A cancellation cannot recall a frame already on air. If START was accepted
+   the node may need another complete update. Keep USB recovery available.
+
+### Reading the transfer counters
+
+- **Modem busy retries** count extra local attempts after a confirmed pre-transmission refusal:
+  `ERR_RADIO_BUSY` (`0x03`, modem not ready) or `ERR_CHANNEL_BUSY` (`0x0E`, channel guard).
+  Only image DATA can retry. Both codes share three retries per frame, after 100, 200 and 400 ms.
+  The modem gets a fresh tag each time; the target sees the same sequence, offset and bytes.
+- **RF resends** count repeat sends after a missing target reply. The image-frame percentage
+  counts each affected image frame once, even if it took several resends. Neither number counts
+  a local refusal as an over-the-air transmission.
+
+The log identifies the refusal, tag, GDFU sequence, wire offset, image byte offset and confirmed
+progress. Busy on START, target power, init DATA or FINISH stops the job. So do exhausted retries,
+an expired lease, a missing or invalid completion, a transport timeout or a radio fault. Check the
+target before manually retrying; an unknown outcome does **not** mean nothing was transmitted.
 
 ## How the radio is handed over
 
@@ -34,14 +97,14 @@ run time) and theme, so cards, buttons, inputs and dialogs look like the rest of
 If the API is missing, the protocol is older, or the host cannot lend the radio, GDFU mode is
 unavailable. The plugin does not export or change the repeater configuration or restart services.
 
-- Repeater suspends mesh operation and lends the chip to this managed plugin. The plugin renews
-  the 120-second lease every 30 seconds. A lost renewal cancels work and closes the chip.
+- Repeater reserves the selected radio and lends the chip or brokers packets over its existing
+  modem connection. The plugin renews the 120-second lease every 30 seconds. A lost renewal stops work.
 - Exit returns the radio. The idle timeout (10 minutes by default) and session limit (60 minutes)
-  apply after any running transfer finishes. **Cancel transfer** leaves GDFU mode active so you
-  can try again. Use **Exit GDFU mode** to resume repeating.
+  apply after any running transfer finishes. On native radios, **Cancel transfer** attempts ABORT and
+  leaves GDFU mode active. On USB and TCP modems it stops packet requests and exits GDFU mode instead.
 - On shutdown, the plugin closes the radio before acknowledging release. If entry is still
   blocked or the lease expires, Repeater must confirm the process has stopped before reopening
-  the chip. Recovery can take until lease expiry. The next discovery checks for `idle` and a
+  the native chip. Recovery can take until lease expiry. The next discovery checks for `idle` and a
   healthy radio before another session can start.
 
 ### Credentials and recovery
@@ -117,12 +180,13 @@ doing anything, and only answers browsers from the same host (plus `allowed_orig
 ## Check your frequency and power
 
 GDFU uses 80 kbit/s GFSK with about 187 kHz of bandwidth. Make sure the profile frequency and the TX power
-are allowed where the repeater is. The 864.1 MHz profile is marked "not yet validated" upstream.
+are allowed where the repeater is. The 864.1 and 915 MHz profiles are marked "not yet validated" upstream.
 
 ## Development
 
 ```bash
-python3 -m pytest tests
+PYTHONPATH=src python3 -m pytest tests
+node tests/test_transfer_ui.cjs
 ```
 
 ```bash

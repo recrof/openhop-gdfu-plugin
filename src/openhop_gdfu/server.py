@@ -23,6 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import protocol as p
 from .firmware import MAX_PACKAGE_BYTES, FirmwareError
+from .radio import MODEM_TYPES, hardware_summary
 from .takeover import TakeoverError
 
 log = logging.getLogger("gdfu.api")
@@ -39,7 +40,6 @@ class Api:
         self.version = version
         self._auth_cache: dict[str, float] = {}
         self._auth_lock = threading.Lock()
-        self._hw_cache: tuple[float, dict] | None = None
 
     def authorised(self, bearer: str) -> bool:
         if not bearer:
@@ -71,18 +71,13 @@ class Api:
                 "summary": {"radio_type": "simulated", "supported": True, "reason": None, "mesh_frequency_hz": None},
                 "method": "simulation",
             }
-        if self._hw_cache and self._hw_cache[0] > time.monotonic():
-            return self._hw_cache[1]
         # Show the leased hardware even if discovery is temporarily unavailable.
         state = self.engine.takeover.load()
         if state and state.get("method") == "lease" and isinstance(state.get("hardware"), dict):
-            from .radio import hardware_summary
-
             info = {"summary": hardware_summary(state["hardware"]), "method": state.get("method")}
         else:
             info = self.engine.takeover.inspect(bearer)
-            info = {"summary": info["summary"], "method": info["method"]}
-        self._hw_cache = (time.monotonic() + 20, info)
+            info = {k: info[k] for k in ("summary", "method", "requires_radio_id", "radios") if k in info}
         return info
 
 
@@ -186,15 +181,23 @@ def make_handler(api: Api, dev_no_auth: bool = False):
                 if method == "POST" and path == "/api/mode/enter":
                     body = self._json()
                     info = api.hardware(bearer)
-                    if not info["summary"]["supported"]:
-                        return self._err(409, info["summary"]["reason"])
-                    e.enter(bearer, body.get("profile"), body.get("tx_power"))
+                    radio_id = body.get("radio_id")
+                    pause_all = body.get("pause_all", False)
+                    profile, power = body.get("profile"), body.get("tx_power")
+                    choice = e.takeover.select(info, radio_id, pause_all, profile, power)
+                    e.enter(bearer, profile, power, radio_id, pause_all, expected=choice)
                     return self._ok({"mode": e.mode})
                 if method == "POST" and path == "/api/mode/exit":
                     e.exit("requested from the GDFU page", force=bool(self._json().get("force")))
                     return self._ok({"mode": e.mode})
                 if method == "POST" and path == "/api/settings":
                     body = self._json()
+                    if "radio_id" in body or "pause_all" in body:
+                        raise TakeoverError("Exit GDFU before changing radio or pause scope")
+                    if e.mode == "off":
+                        hw = api.hardware(bearer)
+                        if hw.get("requires_radio_id") or hw["summary"]["radio_type"] in MODEM_TYPES:
+                            return self._err(409, "Choose settings when entering GDFU mode")
                     e.update_settings(body.get("profile"), body.get("tx_power"))
                     return self._ok({"profile": e.profile, "tx_power": e.tx_power})
                 if method == "POST" and path == "/api/targets/clear":

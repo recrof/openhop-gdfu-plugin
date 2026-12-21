@@ -53,14 +53,16 @@ class FakeRepeater:
                     if method == "GET":
                         return self._send(200, {"success": True, "data": {
                             "supported": True, "protocol_version": 2, "state": "leased" if fake.lease else "idle",
-                            "hardware": fake.config, "holder": "gdfu.updater" if fake.lease else None, "lease_id": (fake.lease or {}).get("lease_id"),
+                            "radio_type": fake.config["radio_type"], "hardware": fake.config, "holder": "gdfu.updater" if fake.lease else None, "lease_id": (fake.lease or {}).get("lease_id"),
                         }})
                     body = self._body()
                     fake.lease_requests.append((self.path, body))
                     if self.path.endswith('/acquire'):
                         if body.get('protocol_version') != 2:
                             return self._send(409, {"success": False, "error": "upgrade plugin"})
-                        fake.lease = {"lease_id": "lease-1", "hardware": fake.config, "ttl_s":120}
+                        fake.lease = {"lease_id": "lease-1", "hardware": fake.config, "ttl_s": 120,
+                                      "radio_type": fake.config["radio_type"], "holder": "gdfu.updater",
+                                      "protocol_version": 2}
                         return self._send(200, {"success": True, "data": fake.lease})
                     if self.path.endswith('/renew'):
                         if fake.fail_renew:

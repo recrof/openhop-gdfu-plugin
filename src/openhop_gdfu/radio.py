@@ -72,6 +72,7 @@ CRC_2_BYTE = 0x02
 WHITENING_ON = 0x01
 
 SUPPORTED_RADIO_TYPES = ("sx1262", "sx1262_ch341")
+MODEM_TYPES = ("modem_usb", "modem_tcp")
 
 
 class RadioError(RuntimeError):
@@ -153,7 +154,9 @@ def hardware_summary(hw: dict) -> dict:
     """What the UI shows about the repeater's radio, and whether GDFU can use it."""
     radio_type = str(hw.get("radio_type") or "").strip().lower()
     radios = hw.get("radios")
-    radio = hw.get("radio") or {}
+    radio = hw.get("radio")
+    if not isinstance(radio, dict):
+        radio = {}
     out = {
         "radio_type": radio_type or None,
         "mesh_frequency_hz": _int(radio.get("frequency")) if radio.get("frequency") else None,
@@ -161,14 +164,19 @@ def hardware_summary(hw: dict) -> dict:
         "reason": None,
     }
     if isinstance(radios, list) and len([r for r in radios if isinstance(r, dict)]) > 1:
-        out["reason"] = "multi-radio (Radio Fabric) repeaters are not supported yet"
+        out["reason"] = "multi-radio hosts must grant one selected endpoint"
     elif radio_type in ("", "none", "null", "disabled", "off", "no_radio"):
         out["reason"] = "the repeater has no radio configured"
+    elif radio_type in MODEM_TYPES:
+        rx = hw.get("gfsk_rx")
+        if (hw["radio_type"] == radio_type and not radios and not hw.get("fabric")
+                and isinstance(rx, dict) and type(rx.get("preset")) is int and rx["preset"] == 3
+                and type(rx.get("frequency_hz")) is int and rx["frequency_hz"] == 915_000_000):
+            out.update(supported=True, profile=3, firmware_power=True)
+        else:
+            out["reason"] = "The modem requires Repeater's 915 MHz GFSK packet API"
     elif radio_type not in SUPPORTED_RADIO_TYPES:
-        out["reason"] = (
-            f"radio_type {radio_type!r} is a modem; GDFU needs direct SX1262 access "
-            "(radio_type sx1262 or sx1262_ch341)"
-        )
+        out["reason"] = f"unsupported radio {radio_type!r}; use SX1262, CH341 or a duplex USB/TCP modem"
     elif not isinstance(hw.get("sx1262"), dict):
         out["reason"] = "the repeater configuration has no sx1262 section"
     else:
@@ -182,6 +190,7 @@ class Sx1262Gfsk:
     def __init__(self, hw: dict):
         self.hw = hw
         self._radio = None  # openhop_core SX1262Radio
+        self._transport = None  # Retain even if the SX1262 constructor fails.
         self._lora = None  # its SX126x
         self._lock = threading.RLock()
         self._cancel = threading.Event()
@@ -255,6 +264,7 @@ class Sx1262Gfsk:
                 auto_setup_gpio=True,
                 set_as_global_gpio=True,
             )
+            self._transport = transport
             set_spi_transport(transport)
             kwargs["spi_transport"] = transport
             kwargs["gpio_manager"] = transport.gpio_manager
@@ -278,10 +288,19 @@ class Sx1262Gfsk:
             self._lora = radio.lora  # begin() creates/replaces the low-level chip object.
             log.info("SX1262 opened for GDFU (%s)", self.hw.get("radio_type"))
 
+    def _close_bridge(self) -> None:
+        # CH341SPITransport.close() leaves Core's adapter in the registry.
+        # Hand back exactly our bridge, never reset all adapters.
+        bridge = getattr(self._transport, "_ch341", None)
+        if bridge is not None:
+            bridge.close()
+        self._transport = None
+
     def close(self) -> None:
         with self._lock:
             radio = self._radio
             if radio is None:
+                self._close_bridge()
                 return
             try:
                 self._front_end(False, radio=radio)
@@ -305,6 +324,7 @@ class Sx1262Gfsk:
                     raise RadioError("GPIO worker has not released its pin")
             radio.cleanup()  # Includes sleep; a second sleep waits on BUSY unnecessarily.
             self._radio = self._lora = None
+            self._close_bridge()
             log.info("SX1262 released")
 
     @property

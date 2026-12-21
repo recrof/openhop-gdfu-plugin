@@ -1,7 +1,7 @@
 """GDFU mode: who holds the radio, what it hears, and the transfer itself.
 
 Modes: off -> entering -> ready (listening for beacons) <-> flashing -> leaving -> off.
-While the mode is anything but "off" the repeater is not repeating, so the
+The selected radio cannot repeat while borrowed. To limit disruption the
 mode ends on its own: after idle_timeout_minutes with no one watching the page,
 after max_session_minutes in any case, and whenever the plugin stops.
 A transfer in progress holds the mode open until it ends; it is never cut
@@ -15,11 +15,12 @@ import logging
 import secrets
 import threading
 import time
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 
 from . import protocol as p
 from .firmware import FirmwarePackage
-from .radio import RadioError
+from .modem import PROFILE as MODEM_PROFILE, LeasedModem, ModemBusy
+from .radio import MODEM_TYPES, RadioError
 from .takeover import ENTRY_RESUME_WINDOW_S, Takeover, TakeoverError
 
 log = logging.getLogger("gdfu.engine")
@@ -27,6 +28,8 @@ log = logging.getLogger("gdfu.engine")
 TARGET_STALE_S = 30  # six missed beacons
 FINISH_PROBE_S = 2 * p.BEACON_INTERVAL_MS / 1000  # beacons to wait for after an unanswered FINISH
 LISTEN_SLICE_S = 0.5
+# One shared budget per image frame, including any target-ACK resends.
+MODEM_BUSY_BACKOFF_S = (0.1, 0.2, 0.4)
 
 
 class FinishUnconfirmed(Exception):
@@ -42,7 +45,7 @@ class GdfuEngine:
         self,
         settings: dict,
         takeover: Takeover,
-        radio_factory: Callable[[dict], object],
+        radio_factory: Callable[[dict], Any],
         on_change: Optional[Callable[[], None]] = None,
     ):
         self.settings = settings
@@ -50,10 +53,10 @@ class GdfuEngine:
         self.takeover.on_note = self._log
         self.radio_factory = radio_factory
         self.on_change = on_change or (lambda: None)
-        self.radio = None
+        self.radio: Any = None
         self.mode = "off"
         self.error: Optional[str] = None
-        self.profile = int(settings.get("default_profile", p.DEFAULT_PROFILE))
+        self._native_profile = int(settings.get("default_profile", p.DEFAULT_PROFILE))
         self.tx_power = int(settings.get("default_tx_power", p.TX_POWER_DEFAULT))
         self.targets: dict[int, dict] = {}
         self.job: Optional[dict] = None
@@ -103,9 +106,22 @@ class GdfuEngine:
             return None
         return min(self.last_activity + self.idle_timeout_s, self.entered_at + self.max_session_s)
 
+    @property
+    def modem(self) -> bool:
+        return isinstance(self.radio, LeasedModem)
+
+    @property
+    def profile(self) -> int:
+        # The modem preset belongs to this lease, not to the next native radio.
+        return MODEM_PROFILE if self.modem else self._native_profile
+
+    def _configure_radio(self) -> None:
+        self.radio.configure(p.PROFILES[self.profile]["freq_hz"], None if self.modem else self.tx_power)
+
     def status(self) -> dict:
         now = time.time()
         with self._lock:
+            lease = self.takeover.load() or {}
             targets = [
                 {
                     **t,
@@ -121,14 +137,20 @@ class GdfuEngine:
                 "error": self.error,
                 "profile": self.profile,
                 "profiles": list(p.PROFILES.values()),
-                "tx_power": self.tx_power,
+                "modem": self.modem,
+                "radio_id": lease.get("radio_id"),
+                "radio_type": lease.get("hardware", {}).get("radio_type"),
+                "pause_all": lease.get("pause_all", True) if lease.get("hardware") else None,
+                "mesh_frequency_hz": lease.get("frequency_hz"),
+                "rearm_us": getattr(self.radio, "rearm_us", None),
+                "tx_power": None if self.modem else self.tx_power,
                 "tx_power_range": [p.TX_POWER_MIN, p.TX_POWER_MAX],
                 "entered_at": self.entered_at,
                 "deadline": self.deadline(),
                 "idle_timeout_s": self.idle_timeout_s,
                 "hard_deadline": (self.entered_at + self.max_session_s) if self.entered_at and self.mode in ("ready", "flashing") else None,
                 "takeover": {
-                    "phase": self.takeover.phase,
+                    "phase": lease.get("phase", "off"),
                     "note": self.takeover.status_note,
                 },
                 "simulate": bool(self.settings.get("simulate")),
@@ -140,18 +162,23 @@ class GdfuEngine:
 
     # -- mode -------------------------------------------------------------
 
-    def enter(self, bearer: str, profile: Optional[int] = None, tx_power: Optional[int] = None) -> None:
+    def enter(self, bearer: str, profile: Optional[int] = None, tx_power: Optional[int] = None,
+              radio_id: Optional[str] = None, pause_all: bool = False, *, expected=None) -> None:
         with self._lock:
             if self._stopping.is_set():
                 raise TakeoverError("Plugin is stopping")
             if self.mode != "off":
                 raise TakeoverError(f"GDFU mode is already {self.mode}")
-            self._apply_settings(profile, tx_power)
+            settings = self._validated_settings(profile, tx_power)
             self.error = None
             self._set_mode("entering")
-            self._entry_thread = self._spawn(lambda: self._enter(bearer), "gdfu-enter")
+            self._entry_thread = self._spawn(
+                lambda: self._enter(bearer, profile=profile, tx_power=tx_power, radio_id=radio_id,
+                                    pause_all=pause_all, expected=expected, settings=settings), "gdfu-enter"
+            )
 
-    def _enter(self, bearer: Optional[str], resume_state: Optional[dict] = None) -> None:
+    def _enter(self, bearer: Optional[str], resume_state=None, profile=None, tx_power=None,
+               radio_id=None, pause_all=False, expected=None, settings=None) -> None:
         try:
             if self.settings.get("simulate"):
                 hw = {"radio_type": "simulated"}
@@ -159,23 +186,30 @@ class GdfuEngine:
             elif resume_state is not None:
                 hw = self.takeover.resume_entry(resume_state)
             else:
-                hw = self.takeover.acquire(bearer)
+                if not bearer:
+                    raise TakeoverError("Dashboard login required")
+                hw = self.takeover.acquire(bearer, profile, tx_power, radio_id, pause_all, expected)
             if self._stopping.is_set():
                 raise TakeoverError("Plugin stopped during radio acquisition")
-            radio = self.radio_factory(hw)
+            if hw.get("radio_type") in MODEM_TYPES:
+                radio = LeasedModem(self.takeover)
+            else:
+                if settings is not None:
+                    self._native_profile, self.tx_power = settings
+                radio = self.radio_factory(hw)
             self.radio = radio  # Entry failures must close partially opened hardware too.
             radio.open()
             if self._stopping.is_set():
                 raise TakeoverError("Plugin stopped while opening the radio")
-            radio.configure(p.PROFILES[self.profile]["freq_hz"], self.tx_power)
+            self._configure_radio()
             self.entered_at = time.time()
             with self._lock:
                 if self._stopping.is_set():
                     raise TakeoverError("Plugin stopped during radio setup")
                 self.touch()
+                power = "modem-controlled power" if self.modem else f"{self.tx_power} dBm"
                 self._log(
-                    f"GDFU mode on: listening on {p.PROFILES[self.profile]['label']} at {self.tx_power} dBm. "
-                    "The repeater is not repeating until GDFU mode ends."
+                    f"GDFU mode on: listening on {p.PROFILES[self.profile]['label']} ({power})."
                 )
                 self._stop_listen.clear()
                 self._set_mode("ready")
@@ -292,7 +326,9 @@ class GdfuEngine:
             return
         phase = state.get("phase")
         age = time.time() - float(state.get("started_at") or 0)
-        if phase == "entering" and age < ENTRY_RESUME_WINDOW_S:
+        # Never reset TX tags or resume a transfer on an old modem lease.
+        modem = state.get("hardware", {}).get("radio_type") in MODEM_TYPES
+        if phase == "entering" and age < ENTRY_RESUME_WINDOW_S and not modem:
             self._log("Recovering an interrupted radio lease")
             self._set_mode("entering")
             self._entry_thread = self._spawn(lambda: self._enter(None, resume_state=state), "gdfu-enter")
@@ -302,27 +338,26 @@ class GdfuEngine:
         # Share the normal leave lock and watchdog, not a second retry loop.
         self._spawn(lambda: self._leave("plugin recovery"), "gdfu-recover")
 
-    def _apply_settings(self, profile, tx_power) -> None:
-        if profile is not None:
-            profile = int(profile)
-            if profile not in p.PROFILES:
-                raise ValueError("unknown profile")
-            self.profile = profile
-        if tx_power is not None:
-            tx_power = int(tx_power)
-            if not p.TX_POWER_MIN <= tx_power <= p.TX_POWER_MAX:
-                raise ValueError(f"TX power must be {p.TX_POWER_MIN}-{p.TX_POWER_MAX} dBm")
-            self.tx_power = tx_power
+    def _validated_settings(self, profile, tx_power) -> tuple[int, int]:
+        profile = self._native_profile if profile is None else int(profile)
+        tx_power = self.tx_power if tx_power is None else int(tx_power)
+        if profile not in p.PROFILES:
+            raise ValueError("unknown profile")
+        if not p.TX_POWER_MIN <= tx_power <= p.TX_POWER_MAX:
+            raise ValueError(f"TX power must be {p.TX_POWER_MIN}-{p.TX_POWER_MAX} dBm")
+        return profile, tx_power
 
     def update_settings(self, profile=None, tx_power=None) -> None:
         with self._lock:
             if self.mode == "flashing":
                 raise TakeoverError("a transfer is running")
+            if self.mode in ("entering", "leaving") or self.modem:
+                raise TakeoverError("Cannot change settings during handover or a fixed modem lease")
             old_profile = self.profile
-            self._apply_settings(profile, tx_power)
+            self._native_profile, self.tx_power = self._validated_settings(profile, tx_power)
             if self.mode == "ready" and self.radio is not None:
                 with self._radio_lock:
-                    self.radio.configure(p.PROFILES[self.profile]["freq_hz"], self.tx_power)
+                    self._configure_radio()
                 if self.profile != old_profile:
                     self.targets.clear()
                 self._log(f"Now on {p.PROFILES[self.profile]['label']} at {self.tx_power} dBm")
@@ -338,16 +373,24 @@ class GdfuEngine:
                 continue
             try:
                 with self._radio_lock:
+                    if self.mode != "ready" or self.radio is None:
+                        continue
                     got = self.radio.recv(LISTEN_SLICE_S, want_rssi=True)
                 faults = 0
             except (RadioError, OSError) as exc:
+                if self.modem:
+                    if self.mode not in ("off", "leaving"):
+                        self.error = f"Modem discovery stopped: {exc}"
+                        self._log(self.error, "error")
+                        self.exit("modem receive failed", force=True)
+                    return
                 faults += 1
                 if faults in (1, 10):
                     self._log(f"Radio fault while listening: {exc}", "warning")
                 if faults % 3 == 0:
                     try:
                         with self._radio_lock:
-                            self.radio.configure(p.PROFILES[self.profile]["freq_hz"], self.tx_power)
+                            self._configure_radio()
                     except Exception:  # noqa: BLE001
                         pass
                 time.sleep(0.5)
@@ -359,7 +402,7 @@ class GdfuEngine:
                 f = p.decode(raw)
             except p.FrameError:
                 continue
-            if f.type == p.BEACON and f.target_id:
+            if f.type == p.BEACON and f.target_id and (not self.modem or f.profile == self.profile):
                 self._note_beacon(f, rssi)
 
     def _note_beacon(self, f: p.Frame, rssi) -> None:
@@ -415,13 +458,18 @@ class GdfuEngine:
                 "finished_at": None,
                 "error": None,
             }
+            if self.modem:
+                self.job.update(modem_busy_retries=0, last_modem_busy=None)
             self._set_mode("flashing")
         self._spawn(lambda: self._flash(target_id, pkg), "gdfu-flash")
 
     def cancel(self) -> None:
-        self._cancel_job.set()
-        if self.radio is not None:
-            self.radio.cancel()
+        with self._lock:
+            if self.mode != "flashing":
+                return
+            self._cancel_job.set()
+            if self.radio is not None:
+                self.radio.cancel()
 
     def _job(self, **kw) -> None:
         with self._lock:
@@ -434,7 +482,7 @@ class GdfuEngine:
         try:
             with self._radio_lock:
                 # A known chip state, as GDFU Updater does before every session.
-                self.radio.configure(p.PROFILES[self.profile]["freq_hz"], self.tx_power)
+                self._configure_radio()
                 session.run(pkg)
             self._job(state="done", finished_at=time.time(), percent=100)
             self._log(f"FINISH acknowledged: {p.format_target_id(target_id)} is booting {pkg.name}")
@@ -449,17 +497,30 @@ class GdfuEngine:
             self._job(state="cancelled", finished_at=time.time())
             self._log("Transfer cancelled", "warning")
         except Exception as exc:  # noqa: BLE001
-            self._job(state="failed", finished_at=time.time(), error=str(exc))
-            self._log(f"Transfer failed: {exc}", "error")
+            if self.modem and self._cancel_job.is_set():
+                self._job(state="cancelled", finished_at=time.time())
+                self._log("Modem transfer cancelled", "warning")
+            else:
+                self._job(state="failed", finished_at=time.time(), error=str(exc))
+                self._log(f"Transfer failed: {exc}", "error")
         finally:
+            if isinstance(session.radio, LeasedModem) and self.job:
+                self._log(f"Transfer {self.job['state']}: RF resends: {self.job['resends']}; "
+                          f"modem busy retries: {self.job['modem_busy_retries']}")
             self.touch()
-            if self.mode == "flashing":
-                try:
-                    with self._radio_lock:
-                        self.radio.configure(p.PROFILES[self.profile]["freq_hz"], self.tx_power)
-                except Exception:  # noqa: BLE001
-                    pass
-                self._set_mode("ready")
+            with self._lock:
+                if self.mode == "flashing":
+                    failed = (self.job or {}).get("state") == "failed"
+                    if self.modem and (self._cancel_job.is_set() or failed):
+                        self._set_mode("leaving")
+                        self._spawn(lambda: self._leave("modem transfer stopped"), "gdfu-leave")
+                    else:
+                        try:
+                            with self._radio_lock:
+                                self._configure_radio()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self._set_mode("ready")
 
     # -- watchdog ---------------------------------------------------------
 
@@ -504,6 +565,7 @@ class _Session:
         self.radio = engine.radio
         self.target_id = target_id
         self.profile = engine.profile
+        self.target_power = p.TX_POWER_DEFAULT if engine.modem else engine.tx_power
         self.session_id = 0
         while self.session_id == 0:
             self.session_id = secrets.randbits(64)
@@ -529,8 +591,7 @@ class _Session:
         self.seq += 1
         return f
 
-    def _exchange_once(self, f: p.Frame, timeout_s: float) -> Optional[p.Frame]:
-        self.radio.send(f.encode())
+    def _receive_reply(self, f: p.Frame, timeout_s: float) -> Optional[p.Frame]:
         until = time.monotonic() + timeout_s
         while True:
             self._check()
@@ -546,6 +607,7 @@ class _Session:
                 continue
             if (
                 r.type in (p.ACK, p.NACK)
+                and (not self.e.modem or r.profile == f.profile)
                 and r.target_id == f.target_id
                 and r.session_id == f.session_id
                 and r.sequence == f.sequence
@@ -579,7 +641,7 @@ class _Session:
         frames, lost = job.get("frames", 0), job.get("lost_frames", 0)
         text = f"Image sent: {total} bytes in {elapsed:.1f} s ({int(total / max(elapsed, 1e-3))} B/s)"
         if frames:
-            text += f"; {lost} of {frames} frames ({lost * 100 // frames}%) needed a resend"
+            text += f"; {lost} of {frames} frames ({lost * 100 / frames:.2f}%) needed a resend"
         if job.get("ack_rssi") is not None:
             text += f"; answers at {job['ack_rssi']:.0f} dBm (weakest {job['ack_rssi_min']:.0f})"
         if job.get("crc_errors"):
@@ -595,7 +657,47 @@ class _Session:
             bits.append(f"{bad} garbled frame{'s' if bad != 1 else ''} heard so far")
         return f" ({'; '.join(bits)})" if bits else ""
 
-    def exchange(self, f: p.Frame, timeout_ms: int = 0, tries: int = 1, waits_ms: Optional[list] = None) -> int:
+    def _check_retry_window(self, delay: float = 0) -> None:
+        self._check()
+        e = self.e
+        if e._stopping.is_set() or e.mode != "flashing" or e.radio is not self.radio:
+            raise Cancelled()
+        # Local refusals aren't contact with the target. Neither they nor
+        # target ACK resends reset this bound. Page idle only applies in ready.
+        if (e.entered_at is None or time.time() + delay >= e.entered_at + e.max_session_s
+                or time.monotonic() + delay >= self.answered_at + p.SESSION_TIMEOUT_MS / 1000):
+            raise RadioError("Session deadline prevents modem busy retry")
+
+    def _wait_busy(self, exc: ModemBusy, f: p.Frame, image_offset: Optional[int], retries: int) -> None:
+        job = self.e.job
+        detail = {
+            "code": exc.code, "status": exc.status, "tag": exc.tag,
+            "frame": f.type_name, "sequence": f.sequence, "offset": f.offset,
+            "image_offset": image_offset, "sent": job["sent"], "total": job["total"],
+            "percent": job["percent"], "frame_retries": retries,
+        }
+        self.e._job(last_modem_busy=detail)
+        note = (f"{exc}; {f.type_name} seq={f.sequence} offset={f.offset}"
+                f" image_offset={image_offset if image_offset is not None else 'n/a'}; "
+                f"{job['sent']}/{job['total']} bytes ACKed ({job['percent']}%)")
+        # Initialization is DATA too. Only the image loop opts in explicitly.
+        if not self.e.modem or image_offset is None or f.type != p.DATA or f.offset == 0:
+            raise RadioError(f"{note}; no busy retry for this frame") from exc
+        limit = len(MODEM_BUSY_BACKOFF_S)
+        if retries >= limit:
+            raise RadioError(f"{note}; modem busy retry budget exhausted ({limit}/{limit})") from exc
+        delay = MODEM_BUSY_BACKOFF_S[retries]
+        self.e._log(f"{note}; retry {retries + 1}/{limit} in {delay * 1000:.0f} ms", "warning")
+        self._check_retry_window(delay)
+        if self.e._cancel_job.wait(delay):
+            raise Cancelled()
+        self._check_retry_window()
+        self.radio.check_retry()
+        self._check_retry_window()
+        self.e._job(modem_busy_retries=job["modem_busy_retries"] + 1)
+
+    def exchange(self, f: p.Frame, timeout_ms: int = 0, tries: int = 1, waits_ms: Optional[list] = None,
+                 *, image_offset: Optional[int] = None) -> int:
         """0 on ACK, the NACK code (>0), or -1 after every try timed out.
 
         Each try waits timeout_ms for the answer, or the matching entry of
@@ -607,10 +709,22 @@ class _Session:
         if wait > 0:
             time.sleep(wait)
         waited, logged = 0, False
+        packet = f.encode()
+        busy_retries = 0
         for attempt, w in enumerate(waits):
-            self._check()
             self.tries = attempt + 1
-            r = self._exchange_once(f, w / 1000)
+            while True:
+                self._check()
+                try:
+                    self.radio.send(packet)  # Same GDFU bytes, fresh tag on every modem request.
+                    break
+                except ModemBusy as exc:
+                    self._wait_busy(exc, f, image_offset, busy_retries)
+                    busy_retries += 1
+            # A scheduled resend refused by the modem never went on air.
+            if attempt and self.e.job is not None:
+                self.e.job["resends"] += 1
+            r = self._receive_reply(f, w / 1000)
             if r is not None:
                 self.answered_at = time.monotonic()
                 self.reply = r
@@ -625,8 +739,6 @@ class _Session:
                     f"No answer to {f.type_name} seq {f.sequence} after {waited} ms; resending{self._link_note()}",
                     "warning",
                 )
-            if self.e.job is not None and not last:
-                self.e.job["resends"] = self.e.job.get("resends", 0) + 1
         return -1
 
     def run(self, pkg: FirmwarePackage) -> None:
@@ -655,12 +767,13 @@ class _Session:
                 raise RuntimeError(f"START refused: {p.nack_text(rc)}")
             started = True
 
-            # SET_TX_POWER: only after this ACK is the link symmetric.
+            # This GDFU command controls the remote bootloader, not the modem.
+            # Request the protocol default on modem links; local power is fixed.
             rc = self.exchange(
-                self.frame(p.SET_TX_POWER, payload=bytes([e.tx_power])), p.CONTROL_TIMEOUT_MS, p.MAX_RETRIES
+                self.frame(p.SET_TX_POWER, payload=bytes([self.target_power])), p.CONTROL_TIMEOUT_MS, p.MAX_RETRIES
             )
             if rc != 0:
-                raise RuntimeError(f"SET_TX_POWER {e.tx_power} dBm: {p.nack_text(rc) if rc > 0 else 'no answer'}")
+                raise RuntimeError(f"SET_TX_POWER {self.target_power} dBm: {p.nack_text(rc) if rc > 0 else 'no answer'}")
 
             # Init packet, whole, at offset 0.
             e._job(state="uploading")
@@ -677,7 +790,7 @@ class _Session:
                 chunk = pkg.image[sent : sent + length]
                 chunk += b"\xff" * (length - len(chunk))
                 f = self.frame(p.DATA, len(pkg.dat) + sent, chunk)
-                rc = self.exchange(f, waits_ms=p.data_resend_schedule_ms())
+                rc = self.exchange(f, waits_ms=p.data_resend_schedule_ms(), image_offset=sent)
                 link = self._link_stats(first_try=self.tries == 1)
                 if rc != 0:
                     raise RuntimeError(f"image @{sent}: " + (p.nack_text(rc) if rc > 0 else "no answer after every retry"))
@@ -706,7 +819,9 @@ class _Session:
                 )
             raise RuntimeError(f"FINISH: {p.nack_text(rc) if rc > 0 else 'no answer'}")
         finally:
-            if started:
+            # A cancelled or ambiguous modem request may already be on air.
+            # Fence the lease rather than sending another packet (even ABORT).
+            if started and not isinstance(self.radio, LeasedModem):
                 self._abort()
 
     def _bootloader_gone(self) -> bool:
