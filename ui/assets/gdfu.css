@@ -52,6 +52,8 @@ body {
 .gdfu-brand + .gdfu-pill { margin-inline-start: auto; }
 
 .gdfu-page { max-width: 1280px; margin: 0 auto; }
+.gdfu-help-link { color: inherit; text-decoration: underline; text-underline-offset: 0.18em; }
+.gdfu-help-link:hover, .gdfu-help-link:focus-visible { color: var(--color-text-primary); }
 .gdfu-grid { display: grid; gap: var(--gdfu-gap); grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
 .gdfu-span { grid-column: 1 / -1; }
 
@@ -59,6 +61,10 @@ body {
 .gdfu-card-head h2 { margin: 0; }
 .gdfu-row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
 .gdfu-stack { display: flex; flex-direction: column; gap: 0.75rem; }
+.gdfu-picker { min-width: 0; }
+.gdfu-picker select { width: 100%; min-width: 0; text-overflow: ellipsis; }
+.gdfu-pause { font-size: 0.875rem; font-weight: 500; min-height: 2rem; cursor: pointer; }
+.gdfu-pause input { width: 1rem; height: 1rem; margin: 0; accent-color: var(--color-primary, #2563eb); }
 .gdfu-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 0.75rem; }
 .gdfu-field label { display: block; font-size: 0.75rem; font-weight: 500; color: var(--color-text-secondary, #94a3b8); margin-bottom: 0.25rem; }
 .gdfu-muted { color: var(--color-text-muted, #64748b); font-size: 0.8125rem; }

@@ -13,6 +13,8 @@ const state = {
   status: null,
   hardware: null,
   hardwareAt: 0,
+  radioId: null,
+  pauseAll: false,
   firmware: [],
   selectedTarget: null,
   selectedFirmware: null,
@@ -41,8 +43,8 @@ function signalBars(rssi) {
 // Link quality during a transfer, with a hint when the numbers point at a cause.
 function linkHtml(job) {
   if (!job.frames) return '';
-  const lossPct = Math.round((job.lost_frames * 100) / job.frames);
-  const parts = [`${lossPct}% of frames resent`];
+  const lossPct = (job.lost_frames * 100) / job.frames;
+  const parts = [`${job.lost_frames} of ${job.frames} image frames resent (${lossPct.toFixed(2)}%)`];
   if (job.ack_rssi != null) parts.push(`answers at ${Math.round(job.ack_rssi)} dBm (weakest ${Math.round(job.ack_rssi_min)})`);
   if (job.crc_errors) parts.push(`${job.crc_errors} garbled`);
   let hint = '';
@@ -55,10 +57,11 @@ function linkHtml(job) {
 }
 function setHtml(id, html) {
   if (state.rendered[id] === html) return false;
-  state.rendered[id] = html;
   const el = document.getElementById(id);
   // Keep a focused control (open select, typing) from being replaced under the user.
-  if (el.contains(document.activeElement) && document.activeElement.matches('select, input')) return false;
+  if (el.contains(document.activeElement) && document.activeElement.matches('select, input') &&
+      !document.activeElement.matches('#f-radio, #f-pause-all')) return false;
+  state.rendered[id] = html;
   el.innerHTML = html;
   return true;
 }
@@ -188,10 +191,16 @@ const MODE_TEXT = {
   leaving: ['Returning the radio…', 'busy'],
 };
 
+function modeText(s) {
+  if (s.takeover.phase === 'revoking') return ['Cleaning up API token…', 'busy'];
+  if (s.takeover.phase === 'fencing') return ['Checking radio recovery…', 'busy'];
+  return MODE_TEXT[s.mode] || [s.mode, ''];
+}
+
 function render() {
   const s = state.status;
   if (!s) return;
-  const [text, tone] = MODE_TEXT[s.mode] || [s.mode, ''];
+  const [text, tone] = modeText(s);
   const pill = $('#mode-pill');
   pill.textContent = s.simulate ? `${text} (simulation)` : text;
   pill.dataset.tone = tone;
@@ -204,23 +213,64 @@ function render() {
   renderLog(s);
 }
 
+function selectedRadio() {
+  return state.hardware?.radios?.find((row) => row.radio_id === state.radioId);
+}
+
+function radioSummary(s) {
+  // When attached (also after a page reload), trust the verified lease, not the picker.
+  if (s.mode !== 'off' && s.radio_id) {
+    return { radio_type: s.radio_type, mesh_frequency_hz: s.mesh_frequency_hz, supported: true };
+  }
+  const row = selectedRadio();
+  return row ? { ...row, mesh_frequency_hz: row.frequency_hz } : state.hardware?.summary;
+}
+
+function radioPicker() {
+  const rows = state.hardware.radios;
+  const one = rows.length === 1;
+  const options = rows.map((row) => {
+    const freq = row.frequency_hz == null ? 'frequency unknown' : `${row.frequency_hz / 1e6} MHz`;
+    const label = [row.radio_id, row.radio_type, freq];
+    if (row.is_default) label.push('default');
+    if (!row.supported) label.push(row.reason.replaceAll('_', ' '));
+    return `<option value="${esc(row.radio_id)}" ${row.radio_id === state.radioId ? 'selected' : ''} ${row.supported ? '' : 'disabled'}>${esc(label.join(' · '))}</option>`;
+  });
+  return `<div class="gdfu-field gdfu-picker">
+      <label for="f-radio">Radio to use for GDFU</label>
+      <select id="f-radio" name="radio_id" class="cfg-select" ${state.busy ? 'disabled' : ''}>
+        <option value="" disabled ${state.radioId ? '' : 'selected'}>Select a radio…</option>
+        ${options.join('')}
+      </select>
+    </div>
+    <label class="gdfu-row gdfu-pause">
+      <input id="f-pause-all" name="pause_all" type="checkbox" ${state.pauseAll ? 'checked' : ''} ${one || state.busy ? 'disabled' : ''}>
+      Pause entire mesh
+    </label>
+    <p class="gdfu-small gdfu-muted">${one ? 'Only one radio is loaded. Repeater will pause the entire mesh.' :
+      state.pauseAll ? 'All mesh reception and transmission on this repeater will pause.' :
+      'Only the selected radio pauses. Its traffic is not rerouted or queued.'}</p>`;
+}
+
 function hardwareReason() {
   const hw = state.hardware?.summary;
   if (!hw) return 'Reading the repeater’s radio configuration…';
-  return hw.supported ? null : `GDFU cannot use this repeater’s radio: ${hw.reason}.`;
+  if (!hw.supported) return `GDFU unavailable: ${hw.reason}.`;
+  if (state.hardware.requires_radio_id && !selectedRadio()?.supported) return 'Select an available radio first.';
+  return null;
 }
 
 function renderActions(s) {
   let html;
   const reason = hardwareReason();
-  if (s.mode === 'off') {
+  if (s.mode === 'off' && s.takeover.phase === 'off') {
     html = `<button class="btn-primary" data-act="enter" ${reason || state.busy ? 'disabled' : ''} title="${esc(reason || '')}">Enter GDFU mode</button>`;
   } else if (s.mode === 'ready') {
     html = `<button class="btn-danger" data-act="exit" ${state.busy ? 'disabled' : ''}>Exit GDFU mode</button>`;
   } else if (s.mode === 'flashing') {
     html = `<button class="btn-danger" disabled title="A transfer is running: cancel it first">Exit GDFU mode</button>`;
   } else {
-    html = `<button class="btn-secondary" disabled>${esc(MODE_TEXT[s.mode]?.[0] || s.mode)}</button>`;
+    html = `<button class="btn-secondary" disabled>${esc(modeText(s)[0])}</button>`;
   }
   if (setHtml('mode-actions', html)) {
     $('[data-act="enter"]')?.addEventListener('click', onEnter);
@@ -234,7 +284,7 @@ function renderBanner(s) {
     parts.push(`<div class="gdfu-banner" data-tone="${state.apiError.tone === 'err' ? 'err' : 'warn'}"><span>${esc(state.apiError.msg)}</span></div>`);
   }
   if (s.error && s.mode === 'off') {
-    parts.push(`<div class="gdfu-banner" data-tone="err"><span><strong>GDFU mode did not start.</strong> ${esc(s.error)}</span></div>`);
+    parts.push(`<div class="gdfu-banner" data-tone="err"><span><strong>GDFU mode stopped.</strong> ${esc(s.error)}</span></div>`);
   }
   if (s.mode === 'ready' || s.mode === 'flashing') {
     const hard = s.hard_deadline ? Math.max(0, s.hard_deadline - s.now) : null;
@@ -244,11 +294,19 @@ function renderBanner(s) {
         ? 'GDFU mode stays on until the transfer ends.'
         : `If this page is closed, the repeater gets its radio back after ${fmtDuration(idle)}.` +
           (hard != null && hard > idle ? ` It gets it back in ${fmtDuration(hard)} at the latest.` : '');
-    parts.push(`<div class="gdfu-banner"><span><strong>The mesh is off the air.</strong> This repeater is not repeating while GDFU mode is on. ${auto}</span></div>`);
+    const selected = s.radio_id ? `<strong>${esc(s.radio_id)}</strong> is in GDFU mode. ` : '';
+    const impact = s.simulate ? 'Simulation only. Mesh traffic is unchanged.' :
+      s.radio_id && s.pause_all === false ? 'Other radios keep their routes. Traffic for this radio is not rerouted.' :
+      'The entire mesh on this repeater is paused.';
+    parts.push(`<div class="gdfu-banner"><span>${selected}${impact} ${auto}</span></div>`);
   }
-  if (s.mode === 'entering' || s.mode === 'leaving' || s.takeover.phase === 'restoring') {
-    const note = s.takeover.note || (s.mode === 'entering' ? 'Taking the radio from the repeater' : 'Giving the radio back to the repeater');
-    parts.push(`<div class="gdfu-banner" data-tone="info"><span>${esc(note)}… the dashboard may be briefly unreachable while the repeater restarts.</span></div>`);
+  if (s.takeover.phase === 'revoking') {
+    parts.push('<div class="gdfu-banner" data-tone="warn"><span>Temporary API token cleanup is pending. GDFU will retry before allowing another session.</span></div>');
+  } else if (s.takeover.phase === 'fencing') {
+    parts.push('<div class="gdfu-banner" data-tone="warn"><span>Waiting for Repeater to confirm the radio is back after the previous session.</span></div>');
+  } else if (s.mode === 'entering' || s.mode === 'leaving' || s.takeover.phase === 'restoring') {
+    const note = s.takeover.note || (s.mode === 'entering' ? 'Requesting the radio lease…' : 'Returning the radio…');
+    parts.push(`<div class="gdfu-banner" data-tone="info"><span>${esc(note)}</span></div>`);
   }
   setHtml('banner', parts.join(''));
   $('#banner').style.display = parts.length ? '' : 'none';
@@ -258,24 +316,29 @@ function profileLabel(p) {
   return `${p.label}${p.validated ? '' : ' (not yet validated upstream)'}`;
 }
 
+function modemLink(s) {
+  return s.modem || ['modem_usb', 'modem_tcp'].includes(radioSummary(s)?.radio_type);
+}
+
 function bandWarning(s) {
-  const mesh = state.hardware?.summary?.mesh_frequency_hz;
-  const prof = s.profiles.find((p) => p.id === Number(state.draft.profile ?? s.profile));
+  const mesh = radioSummary(s)?.mesh_frequency_hz;
+  const prof = s.profiles.find((p) => p.id === Number(modemLink(s) ? 3 : state.draft.profile ?? s.profile));
   if (!mesh || !prof) return '';
   if (Math.abs(mesh - prof.freq_hz) < 60e6) return '';
   return `<p class="gdfu-small gdfu-warn-text">This repeater’s mesh runs at ${(mesh / 1e6).toFixed(3)} MHz; its antenna and front end may be poor at ${prof.label}.</p>`;
 }
 
 function renderRadio(s) {
-  const hw = state.hardware?.summary;
+  const hw = radioSummary(s);
+  const picking = s.mode === 'off' && state.hardware?.requires_radio_id;
   const method = state.hardware?.method;
-  const profile = state.draft.profile ?? s.profile;
+  const modem = modemLink(s);
+  const profile = modem ? 3 : state.draft.profile ?? s.profile;
   const power = state.draft.tx_power ?? s.tx_power;
   const changed = Number(profile) !== s.profile || Number(power) !== s.tx_power;
   const locked = s.mode === 'flashing' || s.mode === 'entering' || s.mode === 'leaving';
   const methodText = {
-    restart: 'Restarts the repeater without its radio on entry and with it on exit (about 20 s each).',
-    lease: 'Borrows the radio through the repeater’s radio lease API: no restart.',
+    lease: 'Repeater radio lease (protocol 2).',
     simulation: 'Simulation: the radio is never touched.',
   }[method] || '';
   const html = `
@@ -284,11 +347,23 @@ function renderRadio(s) {
       <p class="cfg-section-description">The GDFU link: GFSK 80 kbit/s. The profile must be the one the target’s bootloader was built for.</p></div>
     </div>
     <div class="gdfu-stack">
+      ${picking ? radioPicker() : ''}
       <dl class="gdfu-kv">
-        <dt>Repeater radio</dt><dd>${hw ? esc(hw.radio_type || 'none') : '…'}${hw?.mesh_frequency_hz ? ` · mesh at ${(hw.mesh_frequency_hz / 1e6).toFixed(3)} MHz` : ''}</dd>
+        ${picking && selectedRadio() ? `<dt>Selected radio</dt><dd>${esc(state.radioId)}${hw.is_default ? ' · default' : ''}</dd>` : ''}
+        ${s.radio_id ? `<dt>Leased radio</dt><dd>${esc(s.radio_id)}</dd>` : ''}
+        <dt>Radio type</dt><dd>${hw ? esc(hw.radio_type || 'none') : '…'}${hw?.mesh_frequency_hz ? ` · mesh at ${(hw.mesh_frequency_hz / 1e6).toFixed(3)} MHz` : ''}</dd>
         <dt>Hand-off</dt><dd>${esc(methodText) || '…'}</dd>
         ${hw && !hw.supported ? `<dt>Status</dt><dd class="gdfu-err-text">${esc(hw.reason)}</dd>` : ''}
       </dl>
+      ${picking && !selectedRadio() ? '' : modem ? `
+        <dl class="gdfu-kv">
+          <dt>GFSK profile</dt><dd>3 · 915.000 MHz (fixed)</dd>
+          <dt>Local TX power</dt><dd>Controlled by modem firmware</dd>
+          <dt>Target TX request</dt><dd>${esc(s.default_tx_power)} dBm · plugin settings</dd>
+          ${s.rearm_us != null ? `<dt>Last TX to RX</dt><dd>${esc(s.rearm_us)} µs (local only)</dd>` : ''}
+        </dl>
+        ${bandWarning(s)}
+        <p class="gdfu-muted gdfu-small">Repeater keeps the ${hw?.radio_type === 'modem_usb' ? 'USB' : 'TCP'} modem connection. Check the antenna, band and power before flashing. Cancelling returns the radio to the mesh.</p>` : `
       <div class="gdfu-fields">
         <div class="gdfu-field"><label for="f-profile">Profile</label>
           <select id="f-profile" class="cfg-select" ${locked ? 'disabled' : ''}>
@@ -299,9 +374,21 @@ function renderRadio(s) {
       </div>
       ${bandWarning(s)}
       ${s.mode === 'ready' ? `<div class="gdfu-row"><button class="btn-secondary-xs" data-act="apply" ${changed && !state.busy ? '' : 'disabled'}>Apply now</button><span class="gdfu-muted gdfu-small">Changing the profile clears the target list.</span></div>` : '<p class="gdfu-muted gdfu-small">Used when GDFU mode starts.</p>'}
-      <p class="gdfu-muted gdfu-small">Check that the frequency and power are lawful where the repeater is. GDFU’s own minimum is 10 dBm.</p>
+      <p class="gdfu-muted gdfu-small">Check that the frequency and power are lawful where the repeater is. GDFU’s own minimum is 10 dBm.</p>`}
     </div>`;
   if (setHtml('card-radio', html)) {
+    $('#f-radio')?.addEventListener('change', (e) => {
+      state.radioId = e.target.value;
+      state.pauseAll = false;
+      state.draft = { profile: null, tx_power: null };
+      render();
+      $('#f-radio')?.focus();
+    });
+    $('#f-pause-all')?.addEventListener('change', (e) => {
+      state.pauseAll = e.target.checked;
+      render();
+      $('#f-pause-all')?.focus();
+    });
     $('#f-profile')?.addEventListener('change', (e) => {
       state.draft.profile = Number(e.target.value);
       state.rendered['card-radio'] = null;
@@ -325,11 +412,13 @@ function renderTargets(s) {
   const rows = s.targets;
   if (state.selectedTarget && !rows.some((t) => t.id === state.selectedTarget) && s.mode !== 'flashing') state.selectedTarget = null;
   let body;
-  if (s.mode === 'off' || s.mode === 'entering') {
-    body = `<div class="gdfu-empty"><p>Targets are heard only while GDFU mode is on.</p></div>`;
+  if (s.mode === 'off' || s.mode === 'entering' || s.mode === 'leaving') {
+    body = `<div class="gdfu-empty"><p>The repeater listens for targets only in GDFU mode.</p>
+      <p>To enter the bootloader remotely, the target’s firmware must support GDFU OTA. Bluetooth OTA alone won’t work.</p></div>`;
   } else if (!rows.length) {
     body = `<div class="gdfu-empty"><p>Listening on ${esc(s.profiles.find((p) => p.id === s.profile)?.label)}…</p>
-      <p class="gdfu-small">A target in its GDFU bootloader beacons every 5 s. Put it there first (on MeshCore: <span class="gdfu-mono">start ota</span>).</p></div>`;
+      <p>On a MeshCore target with GDFU OTA support, run <code class="gdfu-mono">start ota</code>. The bootloader sends a beacon about every 5 seconds.</p>
+      <p>If the command starts Bluetooth instead, the target won’t appear here.</p></div>`;
   } else {
     body = `<div class="gdfu-scroll"><table class="gdfu-table">
       <thead><tr><th></th><th>Target</th><th>Board</th><th>Signal</th><th>Heard</th></tr></thead>
@@ -388,7 +477,7 @@ function renderFirmware(s) {
   const html = `
     <div class="gdfu-card-head">
       <div><h2 class="cfg-section-title">Firmware</h2>
-      <p class="cfg-section-description">Nordic DFU packages (.zip, the ones MeshCore releases for OTA). Kept on the repeater.</p></div>
+      <p class="cfg-section-description">Upload a Nordic DFU .zip for the target board and its GDFU bootloader. Choose firmware with GDFU OTA support to keep remote updates working.</p></div>
     </div>
     <div class="gdfu-stack">
       ${rows}
@@ -474,11 +563,17 @@ function renderFlash(s) {
         <div class="gdfu-progress" data-state="${esc(job.state)}" role="progressbar" aria-valuenow="${job.percent}" aria-valuemin="0" aria-valuemax="100"><div style="width:${job.percent}%"></div></div>
         <div class="gdfu-row gdfu-muted gdfu-small" style="justify-content:space-between">
           <span>${fmtBytes(job.sent)} of ${fmtBytes(job.total)} · ${job.percent}%</span>
-          <span>${job.bytes_per_s ? `${fmtBytes(job.bytes_per_s)}/s` : ''}${job.resends ? ` · ${job.resends} resends` : ''}${running && job.bytes_per_s && job.total > job.sent ? ` · ${fmtDuration((job.total - job.sent) / job.bytes_per_s)} left` : ''}</span>
+          <span>${job.bytes_per_s ? `${fmtBytes(job.bytes_per_s)}/s` : ''}${running && job.bytes_per_s && job.total > job.sent ? ` · ${fmtDuration((job.total - job.sent) / job.bytes_per_s)} left` : ''}</span>
         </div>
+        ${job.modem_busy_retries != null || job.resends ? `
+          <div class="gdfu-row gdfu-muted gdfu-small">
+            <span>RF resends: ${esc(job.resends ?? 0)}</span>
+            ${job.modem_busy_retries != null ? `<span>Modem busy retries: ${esc(job.modem_busy_retries)}</span>` : ''}
+          </div>` : ''}
+        ${job.target_tx_power != null ? `<span class="gdfu-muted gdfu-small">Target TX request: ${esc(job.target_tx_power)} dBm</span>` : ''}
         ${linkHtml(job)}
         ${job.error ? `<p class="${job.state === 'unconfirmed' ? 'gdfu-warn-text' : 'gdfu-err-text'} gdfu-small" style="margin:0">${esc(job.error)}</p>` : ''}
-        ${job.state === 'failed' || job.state === 'cancelled' ? '<p class="gdfu-muted gdfu-small" style="margin:0">If START was accepted, the target is in its bootloader without an application. It keeps beaconing; flash it again.</p>' : ''}
+        ${job.state === 'failed' || job.state === 'cancelled' ? '<p class="gdfu-muted gdfu-small" style="margin:0">START may have erased the application. Check the target and bootloader before attempting another transfer.</p>' : ''}
       </div>`
     : '';
   const html = `
@@ -526,22 +621,36 @@ function renderLog(s) {
 
 async function onEnter() {
   const s = state.status;
-  const profile = Number(state.draft.profile ?? s.profile);
+  if (hardwareReason() || s.mode !== 'off') return;
+  const row = selectedRadio();
+  const modem = modemLink(s);
+  const profile = modem ? 3 : Number(state.draft.profile ?? s.profile);
   const tx_power = Number(state.draft.tx_power ?? s.tx_power);
   const prof = s.profiles.find((p) => p.id === profile);
-  const method = state.hardware?.method;
+  const body = modem ? { profile } : { profile, tx_power };
+  const all = !row || state.pauseAll || state.hardware.radios.length === 1;
+  if (row) Object.assign(body, { radio_id: row.radio_id, pause_all: state.pauseAll });
+  const radio = row ? `<strong>${esc(row.radio_id)}</strong> (${esc(row.radio_type)})` : 'This radio';
+  const impact = all ? 'This pauses the entire mesh on this repeater: no mesh RX delivery or TX.' :
+    'Other radios keep their routes. Traffic for this radio is not redirected or queued.';
   const ok = await confirmDialog({
-    title: 'Take this repeater off the mesh?',
-    danger: true,
+    title: s.simulate ? 'Start simulation?' : all ? 'Pause the entire mesh?' : 'Borrow the selected radio?',
+    danger: !s.simulate,
     confirm: 'Enter GDFU mode',
     body: `
-      <p>While GDFU mode is on, this repeater <strong>does not repeat</strong>: its radio is on ${esc(prof?.label)} in GFSK, listening for GDFU targets.</p>
-      ${method === 'restart' ? '<p>The repeater restarts without its radio now, and restarts with it when GDFU mode ends. The dashboard is unreachable for a few seconds each time.</p>' : ''}
-      <p>The radio goes back to the repeater when you press Exit, after ${Math.round(s.idle_timeout_s / 60)} minutes without this page open, or if the plugin stops.</p>`,
+      <p>${radio} will listen for GDFU targets on ${esc(prof?.label)}. ${s.simulate ? 'No hardware will be used.' : impact}</p>
+      ${row ? `<p>${row.is_default ? 'This is the default radio. ' : ''}If it is a bridge link, traffic across that link will stop.</p>` : ''}
+      ${modem ? '<p>Discovery only listens. Flashing uses the modem’s firmware-controlled transmit power.</p>' : ''}
+      <p>Exit to return the radio. An idle session ends after ${Math.round(s.idle_timeout_s / 60)} minutes without this page open.</p>`,
   });
   if (!ok) return;
+  if (row && (row !== selectedRadio() || body.pause_all !== state.pauseAll)) {
+    toast('Radio list changed. Review the selection and try again.');
+    return;
+  }
   act(async () => {
-    await api('POST', '/api/mode/enter', { profile, tx_power });
+    await api('POST', '/api/mode/enter', body);
+    state.pauseAll = false;
     state.draft = { profile: null, tx_power: null };
   });
 }
@@ -559,7 +668,8 @@ async function onFlash(target, fw) {
       <dl class="gdfu-kv"><dt>Target</dt><dd class="gdfu-mono">${esc(target.id)} · ${esc(target.board)}</dd>
       <dt>Package</dt><dd>${esc(kindLabel(fw.kind))}, ${fmtBytes(fw.image_bytes)}</dd></dl>
       <p>The target <strong>erases its application first</strong>. If the transfer does not finish, the node stays in its GDFU bootloader with no application until a transfer completes.</p>
-      <p class="gdfu-muted">The package must be built for this target’s board; the target checks the CRC but cannot tell a wrong board’s image apart.</p>`,
+      <p>Check that the package matches the target board. A valid CRC does not confirm compatibility.</p>
+      ${fw.kind === 'application' ? '<p>The firmware must be compatible with the GDFU bootloader. Without GDFU OTA support, the next update may require physical access.</p>' : ''}`,
   });
   if (!ok) return;
   act(() => api('POST', '/api/flash', { target_id: target.id, firmware_id: fw.id }));
@@ -572,15 +682,32 @@ async function loadFirmware() {
 }
 
 async function refresh() {
+  const previous = state.status?.mode;
   state.status = await api('GET', '/api/status');
+  if (previous && previous !== 'off' && state.status.mode === 'off') {
+    state.radioId = null;
+    state.pauseAll = false;
+    state.hardware = null;
+    await loadHardware();
+  }
 }
 
 async function loadHardware() {
   state.hardwareAt = Date.now();
   try {
+    const old = selectedRadio();
     state.hardware = await api('GET', '/api/hardware');
+    const rows = state.hardware.radios || [];
+    const current = selectedRadio();
+    if (!current?.supported || current.radio_type !== old?.radio_type) {
+      state.radioId = rows.length === 1 && rows[0].supported ? rows[0].radio_id : null;
+      state.pauseAll = false;
+    }
+    if (rows.length <= 1) state.pauseAll = false;
   } catch (e) {
     state.hardware = { summary: { supported: false, reason: e.message } };
+    state.radioId = null;
+    state.pauseAll = false;
   }
 }
 
@@ -594,15 +721,14 @@ async function poll() {
   let delay = 1000;
   try {
     await refresh();
+    if (!state.hardware || (state.status.mode === 'off' && Date.now() - state.hardwareAt > 30000 && !$('#modal-root').firstElementChild)) await loadHardware();
     render();
-    if (!state.hardware || (state.status.mode === 'off' && Date.now() - state.hardwareAt > 30000)) await loadHardware();
     if (state.status.mode === 'off') delay = 2500;
   } catch (e) {
     if (e.status === 401) {
       fatal('<p>Your dashboard session has expired.</p><p><a href="/" class="btn-primary" style="display:inline-block;margin-top:.5rem">Sign in again</a></p>');
       return;
     }
-    // The repeater restarts during hand-off; the API itself stays up.
     toast(`Lost contact with the GDFU service (${e.message}); retrying…`);
     delay = 3000;
   }
