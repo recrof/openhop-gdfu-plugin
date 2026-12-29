@@ -18,6 +18,8 @@ import threading
 import time
 from typing import Optional
 
+from .protocol import PROFILES
+
 log = logging.getLogger("gdfu.radio")
 
 # Opcodes (SX1261/2 datasheet chapter 13)
@@ -150,7 +152,33 @@ def _int(value, default=None):
         return int(round(float(text)))
 
 
-def hardware_summary(hw: dict) -> dict:
+MODEM_DEFAULT = 3
+
+
+def modem_preset(rx):
+    if isinstance(rx, dict):
+        preset, hz = rx.get("preset"), rx.get("frequency_hz")
+        if (type(preset) is int and preset in PROFILES and type(hz) is int
+                and hz == PROFILES[preset]["freq_hz"]):
+            return preset
+    return None
+
+
+def modem_options(hw, out):
+    """Project host choices only; absence (not an invalid list) means legacy."""
+    if "gfsk_presets" not in hw:
+        return
+    rows = hw["gfsk_presets"]
+    ids = []
+    if isinstance(rows, list) and len(rows) <= len(PROFILES):
+        ids = [modem_preset(row) for row in rows]
+    if None in ids or len(set(ids)) != len(ids) or MODEM_DEFAULT not in ids:
+        out.update(supported=False, reason="Invalid Repeater GFSK presets")
+        return
+    out["gfsk_presets"] = [{"preset": i, "frequency_hz": PROFILES[i]["freq_hz"]} for i in ids]
+
+
+def hardware_summary(hw: dict, modem_profile=MODEM_DEFAULT) -> dict:
     """What the UI shows about the repeater's radio, and whether GDFU can use it."""
     radio_type = str(hw.get("radio_type") or "").strip().lower()
     radios = hw.get("radios")
@@ -170,11 +198,10 @@ def hardware_summary(hw: dict) -> dict:
     elif radio_type in MODEM_TYPES:
         rx = hw.get("gfsk_rx")
         if (hw["radio_type"] == radio_type and not radios and not hw.get("fabric")
-                and isinstance(rx, dict) and type(rx.get("preset")) is int and rx["preset"] == 3
-                and type(rx.get("frequency_hz")) is int and rx["frequency_hz"] == 915_000_000):
-            out.update(supported=True, profile=3, firmware_power=True)
+                and modem_preset(rx) == modem_profile):
+            out.update(supported=True, profile=modem_profile, firmware_power=True)
         else:
-            out["reason"] = "The modem requires Repeater's 915 MHz GFSK packet API"
+            out["reason"] = "Missing or mismatched modem GFSK preset"
     elif radio_type not in SUPPORTED_RADIO_TYPES:
         out["reason"] = f"unsupported radio {radio_type!r}; use SX1262, CH341 or a duplex USB/TCP modem"
     elif not isinstance(hw.get("sx1262"), dict):

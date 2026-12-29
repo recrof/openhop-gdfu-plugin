@@ -66,7 +66,12 @@ serial port with device permissions for USB, or an authenticated connection for 
 `no_tx`). Run GDFU Updater through the plugin manager. Leave `repeater_url` pointing to Repeater's
 HTTP API, **not** the modem. No modem port, address or token belongs in the plugin.
 
-1. Check the antenna and permitted power. Use a target bootloader built for **profile 3 (915 MHz)**.
+1. Check the antenna and permitted power. Select the target bootloader’s profile before entering:
+   **1 = 433.175 MHz**, **2 = 864.100 MHz**, or **3 = 915.000 MHz** (modem default).
+   Modem transfers have succeeded over the air at 915 MHz. Profiles 1 and 2 remain untested over the air.
+   The choices reflect Repeater support, not modem firmware support. Older hosts without a
+   preset list offer only profile 3. Rejected selections never fall back to another band.
+   Exit GDFU mode before changing the modem profile.
    Modem firmware controls local TX power. The bootloader’s reply power comes from
    `default_tx_power` in plugin settings (10–22 dBm, default 10). Restart the plugin after
    changing it. The Radio card shows the configured request, not measured output.
@@ -162,7 +167,7 @@ The plugin's venv pulls `openhop_core[hardware]>=1.1.4` (Linux only) for the SX1
 | `repeater_url`         | `http://127.0.0.1:8000` | Where the repeater API is.                                                                    |
 | `idle_timeout_minutes` | `10`                    | Return the radio after this long with no GDFU page open (minimum 1).                          |
 | `max_session_minutes`  | `60`                    | Return the radio after this long; a running transfer finishes first (minimum 5).             |
-| `default_profile`      | `2`                     | GDFU profile used when GDFU mode starts.                                                      |
+| `default_profile`      | `2`                     | Native GDFU profile. Modems default to 3.                                                      |
 | `default_tx_power`     | `10`                    | Integer dBm (10–22): modem target default, or both ends on native. Restart plugin after edits. |
 | `simulate`             | `false`                 | Never touch the radio or the repeater; a simulated target answers. For trying the UI.         |
 | `allowed_origins`      | `[]`                    | Extra browser origins allowed to call the API (same host is always allowed).                  |

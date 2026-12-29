@@ -126,7 +126,14 @@ On native radios it opens the chip from the returned `hardware` block, so it nev
 
 ### USB and TCP modem packet extension
 
-`modem_usb` or `modem_tcp` requires idle protocol 2, `hardware.gfsk_rx` preset 3 at 915000000 Hz, and
+For `modem_usb` and `modem_tcp`, idle protocol 2 discovery uses `hardware.gfsk_rx`
+with default preset 3 at 915000000 Hz. Optional `hardware.gfsk_presets` (per modem
+row in a fabric) lists host-supported `{preset, frequency_hz}` pairs, not a firmware
+capability guarantee. Valid pairs: 1/433175000, 2/864100000 and 3/915000000.
+Request the selected integer `gfsk_preset` only on acquire. Without the list, omit
+that field and permit only 3. Require the exact selected pair in `hardware.gfsk_rx`
+on the grant, renewal and owner status before busy retries. Never substitute another
+profile. The plugin requires
 `gfsk_tx_allowed: true`. Permission is not capability: the plugin requests `gfsk_tx: true` on
 acquire and verifies that the same managed holder receives that explicit grant. An RX-only or
 inconsistent grant is returned without sending anything. Repeater keeps the existing USB serial handle or TCP socket.

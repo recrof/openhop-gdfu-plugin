@@ -23,7 +23,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import protocol as p
 from .firmware import MAX_PACKAGE_BYTES, FirmwareError
-from .radio import MODEM_TYPES, hardware_summary
+from .radio import MODEM_DEFAULT, MODEM_TYPES, hardware_summary
 from .takeover import TakeoverError
 
 log = logging.getLogger("gdfu.api")
@@ -74,7 +74,7 @@ class Api:
         # Show the leased hardware even if discovery is temporarily unavailable.
         state = self.engine.takeover.load()
         if state and state.get("method") == "lease" and isinstance(state.get("hardware"), dict):
-            info = {"summary": hardware_summary(state["hardware"]), "method": state.get("method")}
+            info = {"summary": hardware_summary(state["hardware"], state.get("gfsk_preset", MODEM_DEFAULT)), "method": state.get("method")}
         else:
             info = self.engine.takeover.inspect(bearer)
             info = {k: info[k] for k in ("summary", "method", "requires_radio_id", "radios") if k in info}

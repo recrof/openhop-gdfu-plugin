@@ -19,7 +19,7 @@ from typing import Any, Callable, Optional
 
 from . import protocol as p
 from .firmware import FirmwarePackage
-from .modem import PROFILE as MODEM_PROFILE, LeasedModem, ModemBusy
+from .modem import LeasedModem, ModemBusy
 from .radio import MODEM_TYPES, RadioError
 from .takeover import ENTRY_RESUME_WINDOW_S, Takeover, TakeoverError
 
@@ -114,7 +114,7 @@ class GdfuEngine:
     @property
     def profile(self) -> int:
         # The modem preset belongs to this lease, not to the next native radio.
-        return MODEM_PROFILE if self.modem else self._native_profile
+        return self.radio.profile if self.modem else self._native_profile
 
     def _configure_radio(self) -> None:
         self.radio.configure(p.PROFILES[self.profile]["freq_hz"], None if self.modem else self.tx_power)

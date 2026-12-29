@@ -257,6 +257,10 @@ function hardwareReason() {
   if (!hw) return 'Reading the repeater’s radio configuration…';
   if (!hw.supported) return `GDFU unavailable: ${hw.reason}.`;
   if (state.hardware.requires_radio_id && !selectedRadio()?.supported) return 'Select an available radio first.';
+  const s = state.status;
+  if (s?.mode === 'off' && modemLink(s) && !modemProfiles(s).some((p) => p.id === selectedProfile(s))) {
+    return 'The selected modem profile is unavailable. Choose an available profile.';
+  }
   return null;
 }
 
@@ -320,9 +324,21 @@ function modemLink(s) {
   return s.modem || ['modem_usb', 'modem_tcp'].includes(radioSummary(s)?.radio_type);
 }
 
+function selectedProfile(s) {
+  if (s.modem) return s.profile;
+  return Number(state.draft.profile ?? (modemLink(s) ? 3 : s.profile));
+}
+
+function modemProfiles(s) {
+  const presets = radioSummary(s)?.gfsk_presets;
+  return s.profiles.filter((p) => presets
+    ? presets.some((item) => item.preset === p.id && item.frequency_hz === p.freq_hz)
+    : p.id === 3);
+}
+
 function bandWarning(s) {
   const mesh = radioSummary(s)?.mesh_frequency_hz;
-  const prof = s.profiles.find((p) => p.id === Number(modemLink(s) ? 3 : state.draft.profile ?? s.profile));
+  const prof = s.profiles.find((p) => p.id === selectedProfile(s));
   if (!mesh || !prof) return '';
   if (Math.abs(mesh - prof.freq_hz) < 60e6) return '';
   return `<p class="gdfu-small gdfu-warn-text">This repeater’s mesh runs at ${(mesh / 1e6).toFixed(3)} MHz; its antenna and front end may be poor at ${prof.label}.</p>`;
@@ -333,7 +349,7 @@ function renderRadio(s) {
   const picking = s.mode === 'off' && state.hardware?.requires_radio_id;
   const method = state.hardware?.method;
   const modem = modemLink(s);
-  const profile = modem ? 3 : state.draft.profile ?? s.profile;
+  const profile = selectedProfile(s);
   const power = state.draft.tx_power ?? s.tx_power;
   const changed = Number(profile) !== s.profile || Number(power) !== s.tx_power;
   const locked = s.mode === 'flashing' || s.mode === 'entering' || s.mode === 'leaving';
@@ -356,8 +372,16 @@ function renderRadio(s) {
         ${hw && !hw.supported ? `<dt>Status</dt><dd class="gdfu-err-text">${esc(hw.reason)}</dd>` : ''}
       </dl>
       ${picking && !selectedRadio() ? '' : modem ? `
+        ${s.mode === 'off' ? `
+          <div class="gdfu-field"><label for="f-profile">Modem GFSK profile</label>
+            <select id="f-profile" class="cfg-select">
+              ${!modemProfiles(s).some((p) => p.id === profile) ? '<option disabled selected>Unavailable — choose a profile</option>' : ''}
+              ${modemProfiles(s).map((p) => `<option value="${p.id}" ${p.id === profile ? 'selected' : ''}>${p.id} · ${esc(p.label)} — ${p.id === 3 ? 'Tested' : 'Untested'}</option>`).join('')}
+            </select>
+          </div>
+          <p class="gdfu-muted gdfu-small">Repeater offers these profiles. Modem firmware may reject a selection. No automatic fallback.</p>` : ''}
         <dl class="gdfu-kv">
-          <dt>GFSK profile</dt><dd>3 · 915.000 MHz (fixed)</dd>
+          ${s.modem ? `<dt>GFSK profile</dt><dd>${esc(profile)} · ${esc(s.profiles.find((p) => p.id === profile)?.label)}</dd>` : ''}
           <dt>Local TX power</dt><dd>Controlled by modem firmware</dd>
           <dt>Target TX request</dt><dd>${esc(s.default_tx_power)} dBm · plugin settings</dd>
           ${s.rearm_us != null ? `<dt>Last TX to RX</dt><dd>${esc(s.rearm_us)} µs (local only)</dd>` : ''}
@@ -624,7 +648,7 @@ async function onEnter() {
   if (hardwareReason() || s.mode !== 'off') return;
   const row = selectedRadio();
   const modem = modemLink(s);
-  const profile = modem ? 3 : Number(state.draft.profile ?? s.profile);
+  const profile = selectedProfile(s);
   const tx_power = Number(state.draft.tx_power ?? s.tx_power);
   const prof = s.profiles.find((p) => p.id === profile);
   const body = modem ? { profile } : { profile, tx_power };
