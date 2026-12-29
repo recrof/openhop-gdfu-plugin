@@ -17,7 +17,7 @@ import urllib.error
 import urllib.request
 from typing import Callable, Optional
 
-from .radio import MODEM_TYPES, SUPPORTED_RADIO_TYPES, hardware_summary
+from .radio import MODEM_DEFAULT, MODEM_TYPES, SUPPORTED_RADIO_TYPES, hardware_summary, modem_options
 
 log = logging.getLogger("gdfu.takeover")
 
@@ -141,6 +141,7 @@ def _fabric_info(data: dict) -> dict:
         if kind in MODEM_TYPES:
             for name in ("gfsk_rx_capable", "gfsk_tx_capable", "gfsk_tx_allowed"):
                 row[name] = entry.get(name) if type(entry.get(name)) is bool else None
+            modem_options(entry.get("hardware") if isinstance(entry.get("hardware"), dict) else entry, row)
             reason = _modem_limit(entry)
         elif kind not in SUPPORTED_RADIO_TYPES:
             reason = "unsupported_radio"
@@ -262,6 +263,7 @@ class Takeover:
         if kind in MODEM_TYPES or data.get("radio_type") in MODEM_TYPES:
             if data.get("radio_type") != kind or hw.get("radio_type") != kind:
                 raise TakeoverError("Inconsistent modem type in Repeater discovery")
+            modem_options(hw, summary)
             reason = _modem_limit(data)
             if reason:
                 summary.update(supported=False, reason=reason)
@@ -271,11 +273,6 @@ class Takeover:
         return {"hardware": hw, "summary": summary, "method": "lease"}
 
     # -- entry ------------------------------------------------------------
-
-    @staticmethod
-    def validate_modem_settings(profile, tx_power) -> None:
-        if (profile is not None and (type(profile) is not int or profile != 3)) or tx_power is not None:
-            raise TakeoverError("The modem uses profile 3 (915 MHz) and firmware-controlled TX power")
 
     @staticmethod
     def select(info, radio_id=None, pause_all=False, profile=None, tx_power=None) -> dict:
@@ -302,7 +299,13 @@ class Takeover:
                 raise TakeoverError("This Repeater has no selectable radio fabric")
             choice = {"radio_type": summary["radio_type"]}
         if choice["radio_type"] in MODEM_TYPES:
-            Takeover.validate_modem_settings(profile, tx_power)
+            options = (row if info.get("requires_radio_id") else summary).get("gfsk_presets")
+            allowed = [item["preset"] for item in options] if options is not None else [MODEM_DEFAULT]
+            preset = MODEM_DEFAULT if profile is None else profile
+            if type(preset) is not int or preset not in allowed or tx_power is not None:
+                raise TakeoverError("Choose an available modem profile; TX power is firmware-controlled")
+            if options is not None:
+                choice["gfsk_preset"] = preset
         return choice
 
     def acquire(self, bearer: str, profile=None, tx_power=None, radio_id=None,
@@ -386,6 +389,8 @@ class Takeover:
             request.update(radio_id=state["radio_id"], pause_all=pause_all)
         if state["hardware"]["radio_type"] in MODEM_TYPES:
             request["gfsk_tx"] = True
+            if "gfsk_preset" in state:
+                request["gfsk_preset"] = state["gfsk_preset"]
         lease = self.client.lease("acquire", state["token"], request, timeout=75)
         if not isinstance(lease.get("lease_id"), str) or not lease["lease_id"]:
             raise TakeoverError("The repeater did not confirm a radio lease")
@@ -406,7 +411,7 @@ class Takeover:
         if "radio_id" in state and lease.get("pause_all") is not state["pause_all"]:
             raise TakeoverError("Repeater did not confirm the requested mesh pause")
         try:
-            summary = hardware_summary(hw)
+            summary = hardware_summary(hw, state.get("gfsk_preset", MODEM_DEFAULT))
         except (ValueError, TypeError, OverflowError):
             raise TakeoverError("Invalid radio hardware metadata") from None
         if (state.get("frequency_hz") is not None and summary["mesh_frequency_hz"] is not None

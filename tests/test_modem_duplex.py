@@ -58,7 +58,7 @@ class Broker(RepeaterClient):
             return 200, {"radio_status": "leased" if self.held else "ok"}
         elif op == "acquire":
             assert body == {"holder": "gdfu.updater", "protocol_version": 2, "ttl_s": 120,
-                            "confirm_mesh_suspend": True, "gfsk_tx": True}
+                            "confirm_mesh_suspend": True, "gfsk_tx": True, **getattr(self, "expected", {})}
             self.held = True
             data = self.grant
         else:
@@ -767,3 +767,69 @@ def test_retries_survive_first_and_last_image_frame_contention(engine, modem):
     wait_for(lambda: engine.mode != "flashing")
     assert engine.job["state"] == "done" and not engine.job["modem_busy_retries"]
     assert engine.job["last_modem_busy"] is None and modem.tagged == list(range(1, len(modem.sent) + 1))
+
+PRESETS = [{"preset": i, "frequency_hz": hz} for i, hz in enumerate((433175000, 864100000, 915000000), 1)]
+
+
+@pytest.mark.parametrize("kind", ["modem_usb", "modem_tcp"])
+@pytest.mark.parametrize("profile", [1, 2, 3, None])
+def test_selected_modem_transfer(engine, broker, kind, profile):
+    host = broker.client
+    selected = profile or 3
+    host.info["radio_type"] = host.hw["radio_type"] = host.grant["radio_type"] = kind
+    host.hw["gfsk_presets"] = PRESETS
+    host.expected = {"gfsk_preset": selected}
+    host.grant["hardware"] = {"radio_type": kind, "gfsk_rx": PRESETS[selected - 1]}
+    host.target = SimulatedTarget(profile=selected, erase_s=0)
+    host.feed(host.target.beacon())
+    engine.enter(JWT, profile=profile)
+    wait_for(lambda: engine.mode != "entering")
+    assert engine.mode == "ready", engine.error
+    wait_for(lambda: host.target.target_id in engine.targets)
+    assert engine.status()["profile"] == selected
+    broker.renew()
+    broker.check_modem_retry(broker.load())
+    raw, image = make_package(640)
+    engine.flash(host.target.target_id, parse_package("test.zip", raw))
+    wait_for(lambda: engine.mode != "flashing")
+    assert engine.job["state"] == "done" and host.target.flashed == image
+    assert all(frame.profile == selected for frame in host.sent)
+    assert [f.payload for f in host.sent if f.type == p.SET_TX_POWER] == [b"\x0a"]
+
+
+@pytest.mark.parametrize("bad", [True, 1.0, "1", 0, 4, [], {}])
+def test_invalid_modem_selection(broker, bad):
+    broker.client.hw["gfsk_presets"] = PRESETS
+    with pytest.raises(TakeoverError):
+        broker.acquire(JWT, profile=bad)
+    assert "tokens" not in broker.client.calls
+
+
+@pytest.mark.parametrize("options", [None, [], PRESETS[1:], [*PRESETS, PRESETS[0]],
+                                     [{"preset": True, "frequency_hz": 433175000}],
+                                     [{"preset": 1, "frequency_hz": 915000000}]])
+def test_no_unadvertised_preset(broker, options):
+    broker.client.hw["gfsk_presets"] = options
+    with pytest.raises(TakeoverError):
+        broker.acquire(JWT, profile=1)
+    assert "tokens" not in broker.client.calls
+
+
+@pytest.mark.parametrize("stage", ["grant", "renew", "status"])
+def test_never_accept_default_in_place_of_selection(broker, stage):
+    host = broker.client
+    host.hw["gfsk_presets"] = PRESETS
+    host.expected = {"gfsk_preset": 1}
+    if stage != "grant":
+        host.grant["hardware"] = {"radio_type": "modem_tcp", "gfsk_rx": PRESETS[0]}
+        broker.acquire(JWT, profile=1)
+        host.grant["hardware"] = host.hw
+    with pytest.raises(TakeoverError):
+        if stage == "grant":
+            broker.acquire(JWT, profile=1)
+        elif stage == "renew":
+            broker.renew()
+        else:
+            broker.check_modem_retry(broker.load())
+    assert host.calls.count("acquire") == 1 and not host.sent
+    assert broker.release() and not host.key

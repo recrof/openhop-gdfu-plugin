@@ -7,10 +7,8 @@ import threading
 from typing import Optional
 
 from . import protocol as p
-from .radio import MODEM_TYPES, RadioError
+from .radio import MODEM_DEFAULT, MODEM_TYPES, RadioError, modem_preset
 from .takeover import Takeover, TakeoverError
-
-PROFILE = 3
 
 
 class ModemBusy(RadioError):
@@ -43,6 +41,7 @@ class LeasedModem:
 
     def __init__(self, takeover: Takeover):
         self._takeover = takeover
+        self.profile = MODEM_DEFAULT
         self._lease_id = None
         self._principal = None
         self._endpoint = None
@@ -56,13 +55,16 @@ class LeasedModem:
                 or state.get("gfsk_tx") is not True or not state.get("lease_id")
                 or state.get("hardware", {}).get("radio_type") not in MODEM_TYPES):
             raise RadioError("A fresh duplex modem lease is required")
+        self.profile = state.get("gfsk_preset", MODEM_DEFAULT)
+        if modem_preset(state["hardware"].get("gfsk_rx")) != self.profile:
+            raise RadioError("Modem lease preset mismatch")
         self._endpoint = (state.get("radio_id"), state["hardware"]["radio_type"])
         self._lease_id = state["lease_id"]
         self._principal = state["token_id"]
 
     def configure(self, freq_hz: int, tx_dbm: Optional[int]) -> None:
-        if freq_hz != p.PROFILES[PROFILE]["freq_hz"] or tx_dbm is not None:
-            raise RadioError("Modem frequency and TX power are fixed by firmware")
+        if freq_hz != p.PROFILES[self.profile]["freq_hz"] or tx_dbm is not None:
+            raise RadioError("Modem frequency is fixed for this lease; firmware controls TX power")
 
     def cancel(self) -> None:
         self._stopped.set()
@@ -75,6 +77,7 @@ class LeasedModem:
         if (not self._lease_id or self._stopped.is_set() or state.get("phase") != "active"
                 or state.get("lease_id") != self._lease_id or state.get("gfsk_tx") is not True
                 or (state.get("radio_id"), state.get("hardware", {}).get("radio_type")) != self._endpoint
+                or modem_preset(state.get("hardware", {}).get("gfsk_rx")) != self.profile
                 or state.get("token_id") != self._principal or not state.get("token")):
             self.cancel()
             raise RadioError("Modem lease no longer active")

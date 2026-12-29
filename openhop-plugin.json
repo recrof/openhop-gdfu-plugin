@@ -3,7 +3,7 @@
   "id": "gdfu.updater",
   "name": "GDFU Updater",
   "version": "0.1.4",
-  "description": "Flash nRF52 GDFU targets using a native SX1262 or a duplex USB/TCP modem (experimental, 915 MHz). Choose one radio on RF Fabric. Requires radio lease protocol 2.",
+  "description": "Flash nRF52 GDFU targets using a native SX1262 or a duplex USB/TCP modem (experimental, host-selectable profiles). Choose one radio on RF Fabric. Requires radio lease protocol 2.",
   "runtime": {
     "type": "python",
     "entrypoint": "openhop-gdfu"

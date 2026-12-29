@@ -294,3 +294,21 @@ def test_recovery_never_switches_native_endpoint(tmp_path):
     with pytest.raises(TakeoverError):
         t.resume_entry(state)
     assert "renew" not in host.calls and t.release() and not host.key
+
+
+@pytest.mark.parametrize("kind", ["modem_tcp", "modem_usb"])
+def test_fabric_presets_bound_to_selected_radio(tmp_path, kind):
+    host = SelectedBroker(kind)
+    presets = [{"preset": 2, "frequency_hz": 864100000}, host.hw["gfsk_rx"]]
+    host.info["radios"][-1]["gfsk_presets"] = presets
+    host.hw["gfsk_rx"] = presets[0]
+    t = Takeover(tmp_path, host)
+    api = Api(SimpleNamespace(takeover=t), None, host, {}, "test")
+    assert api.hardware(JWT)["radios"][-1]["gfsk_presets"] == presets
+    with pytest.raises(TakeoverError):
+        t.acquire(JWT, profile=1, radio_id="Bench-A")
+    t.acquire(JWT, profile=2, radio_id="Bench-A")
+    assert host.posts[0]["gfsk_preset"] == 2 and host.posts[0]["radio_id"] == "Bench-A"
+    assert api.hardware(JWT)["summary"]["profile"] == 2
+    t.renew()
+    assert t.release()
